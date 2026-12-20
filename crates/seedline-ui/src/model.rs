@@ -1,0 +1,565 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use seedline_core::{
+    EventType, ProjectDetail, ProjectStatus, ProjectSummary, TimelineEvent, AGENT_MAP_FILE,
+};
+
+use crate::layout::RectF;
+
+pub const DAG_NODE_WIDTH: f32 = 148.0;
+pub const DAG_NODE_HEIGHT: f32 = 58.0;
+pub const DAG_COL_GAP: f32 = 38.0;
+pub const DAG_ROW_GAP: f32 = 22.0;
+pub const DAG_PADDING: f32 = 18.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectFilter {
+    All,
+    Active,
+    Paused,
+    Archived,
+}
+
+impl ProjectFilter {
+    pub const ALL_VARIANTS: [Self; 4] = [Self::All, Self::Active, Self::Paused, Self::Archived];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Active => "维护中",
+            Self::Paused => "已暂停",
+            Self::Archived => "已归档",
+        }
+    }
+
+    pub const fn matches(self, status: ProjectStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => matches!(status, ProjectStatus::Active),
+            Self::Paused => matches!(status, ProjectStatus::Paused),
+            Self::Archived => matches!(status, ProjectStatus::Archived),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineViewMode {
+    VerticalList,
+    BranchDag,
+}
+
+impl TimelineViewMode {
+    pub const ALL_VARIANTS: [Self; 2] = [Self::VerticalList, Self::BranchDag];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VerticalList => "竖排清单",
+            Self::BranchDag => "分支节点图",
+        }
+    }
+}
+
+pub fn status_label(status: ProjectStatus) -> &'static str {
+    match status {
+        ProjectStatus::Active => "维护中",
+        ProjectStatus::Paused => "已暂停",
+        ProjectStatus::Archived => "已归档",
+    }
+}
+
+pub fn event_type_label(ty: EventType) -> &'static str {
+    match ty {
+        EventType::Init => "init",
+        EventType::Feat => "feat",
+        EventType::Fix => "fix",
+        EventType::Opt => "opt",
+        EventType::Doc => "doc",
+        EventType::Push => "push",
+        EventType::Release => "release",
+        EventType::Import => "import",
+        EventType::Correction => "fixup",
+    }
+}
+
+pub fn filter_projects(
+    projects: &[ProjectSummary],
+    filter: ProjectFilter,
+) -> Vec<&ProjectSummary> {
+    projects
+        .iter()
+        .filter(|p| filter.matches(p.project.status))
+        .collect()
+}
+
+/// Formats a compact readable timestamp like `2026-12-21 00:08` from an ISO-8601 string.
+pub fn format_short_timestamp(ts: &str) -> String {
+    let trimmed = ts.trim();
+    if trimmed.len() >= 16 && trimmed.as_bytes().get(10) == Some(&b'T') {
+        format!("{} {}", &trimmed[0..10], &trimmed[11..16])
+    } else if trimmed.len() > 19 {
+        trimmed[..19].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Builds a concise, ready-to-paste `AGENT_MAP.md` quick-start onboarding prompt for any AI coding harness.
+pub fn format_agent_map_prompt(detail: &ProjectDetail) -> String {
+    let p = &detail.project;
+    let agent_map_path = Path::new(&p.path).join(AGENT_MAP_FILE);
+    let latest_line = match detail.events.last() {
+        Some(ev) => format!(
+            "- Latest Node: `{} [{}]` ({}) — {} (by {} / {}, {})\n",
+            ev.id,
+            ev.event_type,
+            ev.branch,
+            ev.summary,
+            ev.harness,
+            ev.session,
+            format_short_timestamp(&ev.ts)
+        ),
+        None => "- Latest Node: _(no events recorded yet)_\n".to_string(),
+    };
+    let github_line = match &p.github_url {
+        Some(url) => format!("- GitHub: {url}\n"),
+        None => String::new(),
+    };
+
+    format!(
+        "请先阅读本地项目 `{name}` (`{id}`) 的 `{agent_map}`（从开头的 Quick Lookup Table 速查表入手）以快速掌握模块边界与关键入口，再继续开发。\n\n项目上下文：\n- Local Path: `{path}`\n{github_line}- Status: `{status}` | Total Nodes: {count}\n{latest_line}\nSeedLine 协作约定：\n1. 完成本回合代码改动后，调用 `event_add`（或 `seedline event add {id}`）追加一条一句话不可变节点，带上当前 harness 与会话名。\n2. 不要修改或删除 `.project-log/events.jsonl` 历史行；如需纠偏请追加 `correction` 节点引用 `ref_node_id`。\n3. 仅在功能/用法/依赖显著变化时更新 `README.md`；当文件或入口函数变化时增量维护 `AGENT_MAP.md` 速查表。",
+        name = p.name,
+        id = p.id,
+        agent_map = agent_map_path.display(),
+        path = p.path,
+        github_line = github_line,
+        status = p.status,
+        count = detail.events.len(),
+        latest_line = latest_line,
+    )
+}
+
+/// Detects whether any registered project's event count increased compared to the prior snapshot.
+pub fn detect_new_events(
+    previous_counts: &HashMap<String, usize>,
+    current: &[ProjectSummary],
+) -> bool {
+    current.iter().any(|item| {
+        match previous_counts.get(&item.project.id) {
+            Some(&prev) => item.event_count > prev,
+            None => !previous_counts.is_empty() && item.event_count > 0,
+        }
+    })
+}
+
+pub fn snapshot_event_counts(projects: &[ProjectSummary]) -> HashMap<String, usize> {
+    projects
+        .iter()
+        .map(|p| (p.project.id.clone(), p.event_count))
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DagNodeLayout {
+    pub event_index: usize,
+    pub id: String,
+    pub branch: String,
+    pub col: usize,
+    pub row: usize,
+    pub rect: RectF,
+    pub has_parents: bool,
+    pub has_children: bool,
+    pub is_unmerged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DagEdgeLayout {
+    pub from_index: usize,
+    pub to_index: usize,
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    pub is_unmerged: bool,
+    pub is_merge: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DagLayout {
+    pub nodes: Vec<DagNodeLayout>,
+    pub edges: Vec<DagEdgeLayout>,
+    pub content_width: f32,
+    pub content_height: f32,
+}
+
+impl DagLayout {
+    /// Computes a deterministic left-to-right branching DAG layout from immutable timeline events.
+    ///
+    /// Guarantees:
+    /// - Strictly acyclic column resolution via cycle-guarded DFS (safe even on malformed logs).
+    /// - Primary branch (`main`, or seed node's branch) stays on row `0`; side branches get
+    ///   stable lower lanes with automatic collision avoidance at shared columns.
+    /// - Non-primary branches whose tips have not merged into the primary trunk are flagged
+    ///   `is_unmerged = true` so the renderer draws dimmed dashed lines.
+    pub fn build(events: &[TimelineEvent]) -> Self {
+        if events.is_empty() {
+            return Self::default();
+        }
+
+        let n = events.len();
+        let id_to_idx: HashMap<&str, usize> = events
+            .iter()
+            .enumerate()
+            .map(|(i, ev)| (ev.id.as_str(), i))
+            .collect();
+
+        // Build adjacency: valid parent indices & child counts.
+        let mut parent_indices: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut has_children = vec![false; n];
+        for (i, ev) in events.iter().enumerate() {
+            let mut parents = Vec::new();
+            for pid in &ev.parent_ids {
+                if let Some(&pidx) = id_to_idx.get(pid.as_str()) {
+                    if pidx != i && !parents.contains(&pidx) {
+                        parents.push(pidx);
+                        has_children[pidx] = true;
+                    }
+                }
+            }
+            parent_indices.push(parents);
+        }
+
+        // Cycle-guarded column depth calculation: col(u) = max_{p in parents(u)} (col(p) + 1)
+        let mut cols: Vec<Option<usize>> = vec![None; n];
+        let mut visiting = vec![false; n];
+
+        fn resolve_col(
+            idx: usize,
+            parents: &[Vec<usize>],
+            cols: &mut [Option<usize>],
+            visiting: &mut [bool],
+        ) -> usize {
+            if let Some(c) = cols[idx] {
+                return c;
+            }
+            if visiting[idx] {
+                // Break cycles safely without recursing infinitely.
+                return 0;
+            }
+            visiting[idx] = true;
+            let mut max_col = 0usize;
+            for &p in &parents[idx] {
+                if !visiting[p] {
+                    let pc = resolve_col(p, parents, cols, visiting);
+                    max_col = max_col.max(pc + 1);
+                }
+            }
+            visiting[idx] = false;
+            cols[idx] = Some(max_col);
+            max_col
+        }
+
+        for i in 0..n {
+            resolve_col(i, &parent_indices, &mut cols, &mut visiting);
+        }
+        let cols: Vec<usize> = cols.into_iter().map(|c| c.unwrap_or(0)).collect();
+
+        // Determine primary trunk branch ("main" if present, else the first event's branch).
+        let primary_branch = if events.iter().any(|e| e.branch == "main") {
+            "main".to_string()
+        } else {
+            events[0].branch.clone()
+        };
+
+        // Mark nodes reachable backwards from any primary-trunk node (merged into trunk).
+        let mut reachable_from_primary = vec![false; n];
+        let mut stack: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.branch == primary_branch)
+            .map(|(i, _)| i)
+            .collect();
+        while let Some(curr) = stack.pop() {
+            if reachable_from_primary[curr] {
+                continue;
+            }
+            reachable_from_primary[curr] = true;
+            for &p in &parent_indices[curr] {
+                if !reachable_from_primary[p] {
+                    stack.push(p);
+                }
+            }
+        }
+
+        // Assign stable row lanes per branch, avoiding (col, row) collisions.
+        let mut branch_lane: HashMap<String, usize> = HashMap::new();
+        branch_lane.insert(primary_branch.clone(), 0);
+        let mut next_lane = 1usize;
+        for ev in events {
+            if !branch_lane.contains_key(&ev.branch) {
+                branch_lane.insert(ev.branch.clone(), next_lane);
+                next_lane += 1;
+            }
+        }
+
+        let mut occupied: HashSet<(usize, usize)> = HashSet::new();
+        let mut rows = vec![0usize; n];
+        for (i, ev) in events.iter().enumerate() {
+            let preferred = *branch_lane.get(&ev.branch).unwrap_or(&0);
+            let col = cols[i];
+            let mut row = preferred;
+            while occupied.contains(&(col, row)) {
+                row += 1;
+            }
+            occupied.insert((col, row));
+            rows[i] = row;
+        }
+
+        let mut nodes = Vec::with_capacity(n);
+        let mut max_right = 0.0f32;
+        let mut max_bottom = 0.0f32;
+
+        for (i, ev) in events.iter().enumerate() {
+            let x = DAG_PADDING + (cols[i] as f32) * (DAG_NODE_WIDTH + DAG_COL_GAP);
+            let y = DAG_PADDING + (rows[i] as f32) * (DAG_NODE_HEIGHT + DAG_ROW_GAP);
+            let rect = RectF::from_xywh(x, y, DAG_NODE_WIDTH, DAG_NODE_HEIGHT);
+            max_right = max_right.max(rect.right);
+            max_bottom = max_bottom.max(rect.bottom);
+
+            let is_unmerged = ev.branch != primary_branch && !reachable_from_primary[i];
+            nodes.push(DagNodeLayout {
+                event_index: i,
+                id: ev.id.clone(),
+                branch: ev.branch.clone(),
+                col: cols[i],
+                row: rows[i],
+                rect,
+                has_parents: !parent_indices[i].is_empty(),
+                has_children: has_children[i],
+                is_unmerged,
+            });
+        }
+
+        let mut edges = Vec::new();
+        for (to_idx, parents) in parent_indices.iter().enumerate() {
+            let is_merge = parents.len() > 1;
+            let to_node = &nodes[to_idx];
+            for &from_idx in parents {
+                let from_node = &nodes[from_idx];
+                edges.push(DagEdgeLayout {
+                    from_index: from_idx,
+                    to_index: to_idx,
+                    x1: from_node.rect.right,
+                    y1: (from_node.rect.top + from_node.rect.bottom) * 0.5,
+                    x2: to_node.rect.left,
+                    y2: (to_node.rect.top + to_node.rect.bottom) * 0.5,
+                    is_unmerged: to_node.is_unmerged || from_node.is_unmerged,
+                    is_merge,
+                });
+            }
+        }
+
+        Self {
+            nodes,
+            edges,
+            content_width: max_right + DAG_PADDING,
+            content_height: max_bottom + DAG_PADDING,
+        }
+    }
+
+    /// Computes ancestor and descendant node indices of `selected_idx` for focus highlighting.
+    pub fn related_indices(&self, selected_idx: usize) -> HashSet<usize> {
+        let mut related = HashSet::new();
+        if selected_idx >= self.nodes.len() {
+            return related;
+        }
+        related.insert(selected_idx);
+
+        // Walk ancestors
+        let mut stack = vec![selected_idx];
+        let mut seen_up = HashSet::new();
+        seen_up.insert(selected_idx);
+        while let Some(curr) = stack.pop() {
+            for edge in &self.edges {
+                if edge.to_index == curr && seen_up.insert(edge.from_index) {
+                    related.insert(edge.from_index);
+                    stack.push(edge.from_index);
+                }
+            }
+        }
+
+        // Walk descendants
+        let mut stack_down = vec![selected_idx];
+        let mut seen_down = HashSet::new();
+        seen_down.insert(selected_idx);
+        while let Some(curr) = stack_down.pop() {
+            for edge in &self.edges {
+                if edge.from_index == curr && seen_down.insert(edge.to_index) {
+                    related.insert(edge.to_index);
+                    stack_down.push(edge.to_index);
+                }
+            }
+        }
+
+        related
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seedline_core::ProjectMeta;
+
+    fn make_event(
+        seq: u64,
+        ty: EventType,
+        branch: &str,
+        parents: &[&str],
+        summary: &str,
+    ) -> TimelineEvent {
+        TimelineEvent {
+            id: format!("ev_{seq:04}"),
+            seq,
+            ts: "2026-12-21T00:10:00+08:00".into(),
+            event_type: ty,
+            summary: summary.into(),
+            branch: branch.into(),
+            parent_ids: parents.iter().map(|s| s.to_string()).collect(),
+            harness: "Antigravity".into(),
+            session: "Test Session".into(),
+            session_id: None,
+            commit_hash: None,
+            remote_url: None,
+            tag: None,
+            ref_node_id: None,
+        }
+    }
+
+    fn make_project(id: &str, status: ProjectStatus, event_count: usize) -> ProjectSummary {
+        ProjectSummary {
+            project: ProjectMeta {
+                id: id.into(),
+                name: format!("Project {id}"),
+                description: "Desc".into(),
+                path: format!("D:\\Work\\{id}"),
+                github_url: Some(format!("https://github.com/demo/{id}")),
+                created_at: "2026-12-20T23:00:00+08:00".into(),
+                status,
+                updated_at: "2026-12-21T00:05:00+08:00".into(),
+                last_harness: "Claude Code".into(),
+                last_session: "Feature Sprint".into(),
+                last_session_id: None,
+            },
+            path_exists: true,
+            event_count,
+        }
+    }
+
+    #[test]
+    fn project_status_filter_matches_all_tabs() {
+        let items = vec![
+            make_project("p1", ProjectStatus::Active, 3),
+            make_project("p2", ProjectStatus::Paused, 2),
+            make_project("p3", ProjectStatus::Archived, 5),
+            make_project("p4", ProjectStatus::Active, 1),
+        ];
+
+        assert_eq!(filter_projects(&items, ProjectFilter::All).len(), 4);
+        assert_eq!(filter_projects(&items, ProjectFilter::Active).len(), 2);
+        assert_eq!(filter_projects(&items, ProjectFilter::Paused).len(), 1);
+        assert_eq!(filter_projects(&items, ProjectFilter::Archived).len(), 1);
+    }
+
+    #[test]
+    fn agent_map_prompt_contains_path_latest_node_and_rules() {
+        let summary = make_project("seedline", ProjectStatus::Active, 1);
+        let ev = make_event(1, EventType::Init, "main", &[], "Initialize SeedLine");
+        let detail = ProjectDetail {
+            project: summary.project,
+            path_exists: true,
+            events: vec![ev],
+        };
+
+        let prompt = format_agent_map_prompt(&detail);
+        assert!(prompt.contains("AGENT_MAP.md"));
+        assert!(prompt.contains("Quick Lookup Table"));
+        assert!(prompt.contains("seedline"));
+        assert!(prompt.contains("ev_0001 [init]"));
+        assert!(prompt.contains("https://github.com/demo/seedline"));
+        assert!(prompt.contains("2026-12-21 00:10"));
+    }
+
+    #[test]
+    fn dag_layout_handles_fork_unmerged_branch_and_merge() {
+        let events = vec![
+            make_event(1, EventType::Init, "main", &[], "Seed"),
+            make_event(2, EventType::Feat, "main", &["ev_0001"], "Core"),
+            make_event(3, EventType::Opt, "exp-ui", &["ev_0001"], "Try D2D"),
+            make_event(4, EventType::Feat, "abandoned-try", &["ev_0001"], "Old idea"),
+            make_event(5, EventType::Push, "main", &["ev_0002", "ev_0003"], "Merge D2D"),
+        ];
+
+        let dag = DagLayout::build(&events);
+        assert_eq!(dag.nodes.len(), 5);
+        assert_eq!(dag.edges.len(), 5);
+
+        // Column progression: ev_0001 at 0; ev_0002/3/4 at 1; merge ev_0005 at 2
+        assert_eq!(dag.nodes[0].col, 0);
+        assert_eq!(dag.nodes[1].col, 1);
+        assert_eq!(dag.nodes[2].col, 1);
+        assert_eq!(dag.nodes[3].col, 1);
+        assert_eq!(dag.nodes[4].col, 2);
+
+        // Row lanes: main=0, exp-ui=1, abandoned-try=2
+        assert_eq!(dag.nodes[0].row, 0);
+        assert_eq!(dag.nodes[1].row, 0);
+        assert_eq!(dag.nodes[2].row, 1);
+        assert_eq!(dag.nodes[3].row, 2);
+        assert_eq!(dag.nodes[4].row, 0);
+
+        // exp-ui merged into main -> solid; abandoned-try never merged -> dashed dimmed
+        assert!(!dag.nodes[2].is_unmerged);
+        assert!(dag.nodes[3].is_unmerged);
+
+        let abandoned_edge = dag
+            .edges
+            .iter()
+            .find(|e| e.to_index == 3)
+            .expect("abandoned edge");
+        assert!(abandoned_edge.is_unmerged);
+
+        let merge_edges: Vec<_> = dag.edges.iter().filter(|e| e.to_index == 4).collect();
+        assert_eq!(merge_edges.len(), 2);
+        assert!(merge_edges.iter().all(|e| e.is_merge && !e.is_unmerged));
+    }
+
+    #[test]
+    fn dag_layout_guards_against_cycles_and_same_column_collisions() {
+        // Malformed cyclic parents + parallel nodes on same branch
+        let events = vec![
+            make_event(1, EventType::Init, "main", &["ev_0002"], "Cyclic A"),
+            make_event(2, EventType::Feat, "main", &["ev_0001"], "Cyclic B"),
+            make_event(3, EventType::Fix, "main", &["ev_0001"], "Parallel on main"),
+        ];
+
+        let dag = DagLayout::build(&events);
+        assert_eq!(dag.nodes.len(), 3);
+
+        // Ensure no two nodes occupy the exact same (col, row)
+        let unique_cells: HashSet<(usize, usize)> =
+            dag.nodes.iter().map(|n| (n.col, n.row)).collect();
+        assert_eq!(unique_cells.len(), 3);
+        assert!(dag.content_width > DAG_NODE_WIDTH);
+        assert!(dag.content_height > DAG_NODE_HEIGHT);
+    }
+
+    #[test]
+    fn detect_new_events_flags_count_increases() {
+        let old = snapshot_event_counts(&[make_project("a", ProjectStatus::Active, 2)]);
+        let same = vec![make_project("a", ProjectStatus::Active, 2)];
+        let grown = vec![make_project("a", ProjectStatus::Active, 3)];
+
+        assert!(!detect_new_events(&old, &same));
+        assert!(detect_new_events(&old, &grown));
+    }
+}

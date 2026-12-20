@@ -1,0 +1,205 @@
+use std::fmt;
+use std::str::FromStr;
+
+use chrono::{Local, SecondsFormat};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, SeedLineError};
+
+pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
+
+pub fn now_iso8601() -> String {
+    Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectStatus {
+    Active,
+    Paused,
+    Archived,
+}
+
+impl Default for ProjectStatus {
+    fn default() -> Self {
+        Self::Active
+    }
+}
+
+impl fmt::Display for ProjectStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Active => write!(f, "active"),
+            Self::Paused => write!(f, "paused"),
+            Self::Archived => write!(f, "archived"),
+        }
+    }
+}
+
+impl FromStr for ProjectStatus {
+    type Err = SeedLineError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active" => Ok(Self::Active),
+            "paused" => Ok(Self::Paused),
+            "archived" => Ok(Self::Archived),
+            other => Err(SeedLineError::InvalidInput(format!(
+                "invalid project status '{other}' (expected: active, paused, archived)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMeta {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    pub github_url: Option<String>,
+    pub created_at: String,
+    pub status: ProjectStatus,
+    pub updated_at: String,
+    pub last_harness: String,
+    pub last_session: String,
+    pub last_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventType {
+    Init,
+    Feat,
+    Fix,
+    Opt,
+    Doc,
+    Push,
+    Release,
+    Import,
+    Correction,
+}
+
+impl fmt::Display for EventType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Init => write!(f, "init"),
+            Self::Feat => write!(f, "feat"),
+            Self::Fix => write!(f, "fix"),
+            Self::Opt => write!(f, "opt"),
+            Self::Doc => write!(f, "doc"),
+            Self::Push => write!(f, "push"),
+            Self::Release => write!(f, "release"),
+            Self::Import => write!(f, "import"),
+            Self::Correction => write!(f, "correction"),
+        }
+    }
+}
+
+impl FromStr for EventType {
+    type Err = SeedLineError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "init" => Ok(Self::Init),
+            "feat" => Ok(Self::Feat),
+            "fix" => Ok(Self::Fix),
+            "opt" => Ok(Self::Opt),
+            "doc" => Ok(Self::Doc),
+            "push" => Ok(Self::Push),
+            "release" => Ok(Self::Release),
+            "import" => Ok(Self::Import),
+            "correction" => Ok(Self::Correction),
+            other => Err(SeedLineError::InvalidInput(format!(
+                "invalid event type '{other}' (expected: init, feat, fix, opt, doc, push, release, import, correction)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineEvent {
+    pub id: String,
+    pub seq: u64,
+    pub ts: String,
+    #[serde(rename = "type")]
+    pub event_type: EventType,
+    pub summary: String,
+    pub branch: String,
+    pub parent_ids: Vec<String>,
+    pub harness: String,
+    pub session: String,
+    pub session_id: Option<String>,
+    pub commit_hash: Option<String>,
+    pub remote_url: Option<String>,
+    pub tag: Option<String>,
+    pub ref_node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Default for DockEdge {
+    fn default() -> Self {
+        Self::Right
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    Light,
+    Dark,
+}
+
+impl Default for ThemeMode {
+    fn default() -> Self {
+        Self::Light
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPreferences {
+    pub dock_edge: DockEdge,
+    pub vertical_position: f32,
+    pub theme_mode: ThemeMode,
+    pub reduced_motion: bool,
+    pub autostart: bool,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            dock_edge: DockEdge::Right,
+            vertical_position: 0.5,
+            theme_mode: ThemeMode::Light,
+            reduced_motion: false,
+            autostart: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Registry {
+    pub version: u32,
+    pub preferences: UiPreferences,
+    pub projects: Vec<ProjectMeta>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            version: REGISTRY_SCHEMA_VERSION,
+            preferences: UiPreferences::default(),
+            projects: Vec::new(),
+        }
+    }
+}
