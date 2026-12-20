@@ -7,6 +7,19 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, SeedLineError};
 
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
+pub const MIN_WINDOW_OPACITY: f32 = 0.45;
+pub const MAX_WINDOW_OPACITY: f32 = 1.0;
+pub const DEFAULT_WINDOW_OPACITY: f32 = 0.95;
+pub const MIN_BACKDROP_BLUR: f32 = 0.0;
+pub const MAX_BACKDROP_BLUR: f32 = 1.0;
+pub const DEFAULT_BACKDROP_BLUR: f32 = 0.0;
+pub const DEFAULT_AUTO_COLLAPSE_ON_OUTSIDE_CLICK: bool = true;
+pub const MIN_README_PREVIEW_DELAY_MS: u32 = 500;
+pub const MAX_README_PREVIEW_DELAY_MS: u32 = 8000;
+pub const DEFAULT_README_PREVIEW_DELAY_MS: u32 = 3000;
+pub const MIN_README_PREVIEW_LINES: u32 = 10;
+pub const MAX_README_PREVIEW_LINES: u32 = 200;
+pub const DEFAULT_README_PREVIEW_LINES: u32 = 50;
 
 pub fn now_iso8601() -> String {
     Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
@@ -172,6 +185,11 @@ pub struct UiPreferences {
     pub theme_mode: ThemeMode,
     pub reduced_motion: bool,
     pub autostart: bool,
+    pub window_opacity: f32,
+    pub backdrop_blur: f32,
+    pub auto_collapse_on_outside_click: bool,
+    pub readme_preview_delay_ms: u32,
+    pub readme_preview_lines: u32,
 }
 
 impl Default for UiPreferences {
@@ -182,7 +200,52 @@ impl Default for UiPreferences {
             theme_mode: ThemeMode::Light,
             reduced_motion: false,
             autostart: false,
+            window_opacity: DEFAULT_WINDOW_OPACITY,
+            backdrop_blur: DEFAULT_BACKDROP_BLUR,
+            auto_collapse_on_outside_click: DEFAULT_AUTO_COLLAPSE_ON_OUTSIDE_CLICK,
+            readme_preview_delay_ms: DEFAULT_README_PREVIEW_DELAY_MS,
+            readme_preview_lines: DEFAULT_README_PREVIEW_LINES,
         }
+    }
+}
+
+impl UiPreferences {
+    pub fn clamp_window_opacity(value: f32) -> f32 {
+        if value.is_nan() {
+            DEFAULT_WINDOW_OPACITY
+        } else {
+            value.clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY)
+        }
+    }
+
+    pub fn clamp_backdrop_blur(value: f32) -> f32 {
+        if value.is_nan() {
+            DEFAULT_BACKDROP_BLUR
+        } else {
+            value.clamp(MIN_BACKDROP_BLUR, MAX_BACKDROP_BLUR)
+        }
+    }
+
+    pub fn clamp_readme_preview_delay_ms(value: u32) -> u32 {
+        value.clamp(MIN_README_PREVIEW_DELAY_MS, MAX_README_PREVIEW_DELAY_MS)
+    }
+
+    pub fn clamp_readme_preview_lines(value: u32) -> u32 {
+        value.clamp(MIN_README_PREVIEW_LINES, MAX_README_PREVIEW_LINES)
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.vertical_position = if self.vertical_position.is_nan() {
+            0.5
+        } else {
+            self.vertical_position.clamp(0.05, 0.95)
+        };
+        self.window_opacity = Self::clamp_window_opacity(self.window_opacity);
+        self.backdrop_blur = Self::clamp_backdrop_blur(self.backdrop_blur);
+        self.readme_preview_delay_ms =
+            Self::clamp_readme_preview_delay_ms(self.readme_preview_delay_ms);
+        self.readme_preview_lines = Self::clamp_readme_preview_lines(self.readme_preview_lines);
+        self
     }
 }
 

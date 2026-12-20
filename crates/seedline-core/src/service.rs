@@ -515,13 +515,14 @@ impl SeedLineService {
     }
 
     pub fn get_preferences(&self) -> Result<UiPreferences> {
-        Ok(self.registry.load()?.preferences)
+        Ok(self.registry.load()?.preferences.sanitized())
     }
 
     pub fn set_preferences(&self, prefs: UiPreferences) -> Result<UiPreferences> {
+        let clean = prefs.sanitized();
         self.registry.update(|reg| {
-            reg.preferences = prefs.clone();
-            Ok(prefs)
+            reg.preferences = clean.clone();
+            Ok(clean)
         })
     }
 }

@@ -24,7 +24,11 @@ pub use github::{
 pub use lock::{FileLock, DEFAULT_LOCK_TIMEOUT};
 pub use models::{
     now_iso8601, DockEdge, EventType, ProjectMeta, ProjectStatus, Registry, ThemeMode,
-    TimelineEvent, UiPreferences, REGISTRY_SCHEMA_VERSION,
+    TimelineEvent, UiPreferences, DEFAULT_AUTO_COLLAPSE_ON_OUTSIDE_CLICK, DEFAULT_BACKDROP_BLUR,
+    DEFAULT_README_PREVIEW_DELAY_MS, DEFAULT_README_PREVIEW_LINES, DEFAULT_WINDOW_OPACITY,
+    MAX_BACKDROP_BLUR, MAX_README_PREVIEW_DELAY_MS, MAX_README_PREVIEW_LINES, MAX_WINDOW_OPACITY,
+    MIN_BACKDROP_BLUR, MIN_README_PREVIEW_DELAY_MS, MIN_README_PREVIEW_LINES, MIN_WINDOW_OPACITY,
+    REGISTRY_SCHEMA_VERSION,
 };
 pub use registry::{default_registry_path, RegistryStore, REGISTRY_ENV_VAR};
 pub use service::{

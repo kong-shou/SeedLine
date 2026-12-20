@@ -110,3 +110,101 @@
   - `crates/seedline-ui/Cargo.toml`, `crates/seedline-ui/src/{system.rs,app.rs}`
   - `DELIVERY.md`
 - **Notes / Open Issues**: Ready for direct double-click launch from Explorer as well as terminal/MCP usage.
+
+### [2026-12-21 01:17] M5 — Clickable GitHub URL, Inline Project Status Switcher & Appearance Settings (Opacity + DWM Blur)
+- **Status**: `done`
+- **Summary**:
+  - **Clickable GitHub URL text**: Made the GitHub URL text row in the project detail metadata card directly clickable (`DrawerHoverTarget::GithubLink`) with pointer cursor, primary-color hover highlight, underline feedback, and browser launch via `ShellExecuteW` (alongside the `GitHub ↗` button); unlinked projects display muted text with standard cursor and toast feedback.
+  - **Inline Project Status Switcher**: Added a compact flat segmented control (`维护中` / `已暂停` / `已归档`) with a `180ms ease-out` sliding pill indicator (`MotionEngine::status_pos`) in the project detail view; clicking updates status through `SeedLineService::set_project_status` (syncing both `registry.json` and `.project-log/meta.json`), refreshes list/filter counts live, and shows a confirmation toast.
+  - **Appearance Settings (Window Opacity & Backdrop Blur)**: Extended `UiPreferences` in `seedline-core` with backward-compatible `#[serde(default)]` fields `window_opacity` (`0.45..=1.0`, default `0.95`) and `backdrop_blur` (`0.0..=1.0`, default `0.0`) with clamping sanitization; added a header gear icon button and tray menu entry (`外观设置...`) opening a flat Settings panel with draggable **Window Opacity** and **Backdrop Blur** sliders, live layered surface alpha composition (`compute_effective_surface_alpha`), dynamic Windows `SetWindowCompositionAttribute` (`ACCENT_ENABLE_ACRYLICBLURBEHIND` / `ACCENT_ENABLE_BLURBEHIND`) + `DwmSetWindowAttribute(DWMWCP_ROUND)` with graceful fallback to `DwmEnableBlurBehindWindow`, plus `250ms` debounced persistence to `registry.json` (flushed on collapse/exit).
+  - Updated `AGENT_MAP.md` Quick Lookup Table and appended immutable node `ev_0003 [feat]` to `seedline`.
+- **Verification**:
+  - `cargo test` passed 38/38 tests with 0 warnings (`seedline-core`: 11 including backward-compatible `UiPreferences` deserialization & clamping; `seedline-ui`: 20 including status index roundtrip, slider math, effective alpha, `AABBGGRR` accent color encoding, and settings/detail layout bounds; `seedline-cli`: 7).
+  - `cargo build --release` succeeded with 0 warnings (`D:\Gemini work\SeedLine\target\release\seedline.exe`, `1,886,720 bytes` / `1.80 MB`; moved aside an active MCP-held `seedline.prev.exe` before linking).
+  - Executed `target\release\seedline.exe event add seedline` and `project show seedline` verifying `ev_0003 (#3) [feat]` appended cleanly.
+- **Files Created / Changed**:
+  - `crates/seedline-core/src/{models.rs,lib.rs,tests.rs}`
+  - `crates/seedline-ui/Cargo.toml`, `crates/seedline-ui/src/{layout.rs,model.rs,anim.rs,system.rs,renderer.rs,app.rs}`
+  - `AGENT_MAP.md`, `.project-log/{events.jsonl,meta.json}`, `DELIVERY.md`
+- **Notes / Open Issues**: Note that a running `seedline.exe mcp` host held the previous binary file, which was safely rotated to `target\release\seedline.prev.exe` so the fresh M5 release binary is active at `target\release\seedline.exe`.
+
+### [2026-12-21 01:33] M5.1 — GitHub Link Text Measurement, Blur+Opacity Compositing Fix & Pure Theme Button Label
+- **Status**: `done`
+- **Summary**:
+  - **Exact GitHub URL underline & hitbox**: Added `Renderer::measure_small_text_width` using DirectWrite `IDWriteTextLayout::GetMetrics()` (`width` / `widthIncludingTrailingWhitespace` clamped to line width) paired with `layout::compute_text_link_rects` and shared `model::format_github_link_text`, trimming both the hover underline and pointer hit region (`+6px` margin) to the actual rendered URL text width.
+  - **Blur + Opacity compositing fix**: Switched `apply_window_backdrop_blur` from `ACCENT_ENABLE_ACRYLICBLURBEHIND` (whose built-in luminosity layer overrode low `window_opacity` on `UpdateLayeredWindow`) to `ACCENT_ENABLE_BLURBEHIND` (`3`) + `DWMWCP_ROUND` (with `DwmEnableBlurBehindWindow` fallback), wired `sync_backdrop_blur()` on opacity slider changes, eliminated double-alpha stacking between `body` and `header`/`footer` in `renderer.rs`, and unified all list/detail/timeline/DAG/settings card overlays under `compute_drawer_surface_alphas` so `45%..100%` opacity transitions smoothly both with and without backdrop blur while keeping text crisp.
+  - **Pure theme name button**: Changed the top-right theme toggle button label to display only the active theme name with no verb (`白草净善` in Light mode, `幽林夜梦` in Dark mode) and widened `theme_button` to `80.0` DIPs in `layout.rs`.
+  - Appended immutable `ev_0004 [fix]` node to `seedline`.
+- **Verification**:
+  - `cargo test` passed 39/39 tests with 0 warnings (`seedline-core`: 11, `seedline-ui`: 21 including new `text_link_rects_match_measured_width_and_clamp_to_line` and 45%/42%-blur composite alpha assertions, `seedline-cli`: 7).
+  - `cargo build --release` succeeded with 0 warnings (`D:\Gemini work\SeedLine\target\release\seedline.exe`, `1,889,280 bytes` / `1.80 MB`).
+  - Executed `target\release\seedline.exe event add seedline --type fix` and `project show seedline` verifying `ev_0004 (#4) [fix]` recorded cleanly.
+- **Files Created / Changed**:
+  - `crates/seedline-ui/src/{layout.rs,model.rs,system.rs,renderer.rs,app.rs}`
+  - `.project-log/{events.jsonl,meta.json}`, `DELIVERY.md`
+- **Notes / Open Issues**: No structural module changes, so `AGENT_MAP.md` was left unchanged as instructed.
+
+### [2026-12-21 01:52] M6 — Global Outside-Click Auto-Collapse & Hover `README.md` Side Preview Popover
+- **Status**: `done`
+- **Summary**:
+  - **Backward-compatible `UiPreferences` extensions (`seedline-core`)**: Added `#[serde(default)]` fields `auto_collapse_on_outside_click` (default `true`), `readme_preview_delay_ms` (default `3000`, clamped `500..=8000`), and `readme_preview_lines` (default `50`, clamped `10..=200`) with full sanitization and legacy JSON compatibility.
+  - **Global outside-click auto-collapse (`system.rs`, `app.rs`, `layout.rs`)**: Added `OutsideClickHook` (`WH_MOUSE_LL`), installed strictly while the drawer is expanded and the toggle is enabled (unhooked immediately on collapse for 0% idle overhead). Clicks outside both the main drawer and visible README preview popover auto-collapse the drawer back to the edge pill bar, while suppressing false triggers during tray context menus, pill drags, slider/DAG drags, tray-icon close clicks, and movement/clicks between the drawer and README popover.
+  - **Hover `README.md` side preview popover + Bezier connector (`layout.rs`, `model.rs`, `anim.rs`, `renderer.rs`, `app.rs`)**: Hovering a project card for `readme_preview_delay_ms` opens a dedicated layered rounded popover window (`readme_hwnd`) plus a click-through smooth gold/emerald Bezier curve + anchor-dot connector (`connector_hwnd`) on the left of the drawer (auto-flipping to the right when docked on the left monitor edge or lacking room). Follows active theme, `window_opacity`, and DWM `backdrop_blur`; displays project name, `README.md` & line-count badges, first `readme_preview_lines` lines (with truncation hint or friendly missing-file state), fade+slide transition respecting `reduced_motion`, `240ms` pointer-transit grace period, and **Ctrl + Mouse Wheel** scrolling from either the project card or preview window without scrolling the project list.
+  - **Scrollable Settings panel**: Added wheel scrolling and an **交互与 README 悬停预览** card with the `点击外部自动收起` toggle plus `README 悬停延迟 (0.5s – 8.0s)` and `README 预览行数 (10 – 200 行)` flat sliders with debounced persistence.
+  - Updated `AGENT_MAP.md` Quick Lookup Table and appended immutable node `ev_0005 [feat]` to `seedline`.
+- **Verification**:
+  - `cargo test` passed 41/41 tests with 0 warnings (`seedline-core`: 11 including M6 preference defaults, clamping & legacy compatibility; `seedline-ui`: 23 including `readme_preview_flips_sides_for_right_vs_left_dock_and_clamps_to_monitor`, `readme_preview_truncates_lines_handles_missing_and_clamps_scroll`, slider math & outside-window hit checks; `seedline-cli`: 7).
+  - `cargo build --release` succeeded with 0 warnings (`D:\Gemini work\SeedLine\target\release\seedline.exe`, `1,939,968 bytes` / `1.85 MB`).
+  - Executed `target\release\seedline.exe event add seedline --type feat` and `project show seedline` confirming `ev_0005 (#5) [feat]` recorded cleanly.
+- **Files Created / Changed**:
+  - `crates/seedline-core/src/{models.rs,lib.rs,tests.rs}`
+  - `crates/seedline-ui/src/{layout.rs,model.rs,anim.rs,system.rs,renderer.rs,app.rs}`
+  - `AGENT_MAP.md`, `.project-log/{events.jsonl,meta.json}`, `DELIVERY.md`
+- **Notes / Open Issues**: Ready for use; all milestones M1–M6 complete with 0 warnings.
+
+### [2026-12-21 02:03] M6.1 — Native Markdown Rendering for `README.md` Hover Preview (`pulldown-cmark` + Direct2D/DirectWrite)
+- **Status**: `done`
+- **Summary**:
+  - **Lightweight `pulldown-cmark` parser (`crates/seedline-ui/src/markdown.rs`)**: Added `pulldown-cmark = { version = "0.12", default-features = false }` (zero HTML renderer / CLI bloat, zero WebView2, zero external runtime dependencies) with `ENABLE_TABLES | ENABLE_STRIKETHROUGH | ENABLE_TASKLISTS`, parsing the first `readme_preview_lines` lines into a structured block/inline AST (`Heading`, `Paragraph`, `CodeBlock`, `BlockQuote`, `ListItem` with bullet/ordered/task markers, `ThematicBreak`, `Table`) plus UTF-16 code-unit range flattening (`flatten_spans`) for DirectWrite. Pre-parsed once inside `load_readme_preview` (`model.rs`) so scroll/animation frames perform zero re-parsing.
+  - **Native Direct2D + DirectWrite Markdown typography (`crates/seedline-ui/src/renderer.rs`)**: Rendered all Markdown constructs strictly following Nahida Light (`白草净善`) / Dark (`幽林夜梦`) palettes and panel translucency (`card_overlay_alpha`):
+    - `# / ## / ###` headings with font size hierarchy, bold weight, and subtle gold/border bottom rules;
+    - **Bold**, *italic*, ~~strikethrough~~ (muted tint), and `[link](url)` primary-color highlight + underline via `IDWriteTextLayout` range attributes & `SetDrawingEffect`;
+    - `` `inline code` `` in `Consolas` with exact `HitTestTextRange` rounded-pill backing cards;
+    - ```` ```code blocks``` ```` in flat rounded `surface_2` cards with `Consolas` monospace text and optional top-right language tag;
+    - `-` / `1.` nested lists and `[x]` / `[ ]` flat checkboxes with custom Direct2D checkmarks;
+    - `>` blockquotes with left Dendro-green vertical accent bar and soft translucent tint;
+    - `---` dividers with centered antique-gold diamond and GFM tables with tinted header row, alternating row shading, and crisp column/row gridlines.
+  - **Unified height measurement & scrolling**: Shared `layout_or_draw_md_blocks` / `measure_readme_markdown_height` between `renderer.rs` and `app.rs::scroll_readme` so **Ctrl + Mouse Wheel** scrolling, scrollbar thumb sizing, truncation hints, and empty states remain 100% accurate.
+  - Updated `AGENT_MAP.md` Quick Lookup Table with `crates/seedline-ui/src/markdown.rs` and appended immutable `ev_0006 [feat]` node to `seedline`.
+- **Verification**:
+  - `cargo test` passed 44/44 tests with 0 warnings (`seedline-core`: 11, `seedline-ui`: 26 including 3 new `markdown::tests` covering headings/inline styles/UTF-16 ranges, lists/tasklists/blockquotes/code blocks/GFM tables, and truncated unclosed code fences; `seedline-cli`: 7).
+  - `cargo build --release` succeeded with 0 warnings (`D:\Gemini work\SeedLine\target\release\seedline.exe`, `2,294,784 bytes` / `2.19 MB`).
+  - Executed `target\release\seedline.exe event add seedline --type feat` and `project show seedline` confirming `ev_0006 (#6) [feat]` recorded cleanly.
+- **Files Created / Changed**:
+  - `crates/seedline-ui/Cargo.toml`, `crates/seedline-ui/src/{lib.rs,markdown.rs,model.rs,renderer.rs,app.rs}`, `Cargo.lock`
+  - `AGENT_MAP.md`, `.project-log/{events.jsonl,meta.json}`, `DELIVERY.md`
+- **Notes / Open Issues**: Single release binary (`2.19 MB`) now natively renders Markdown in the `README.md` side preview window with zero WebView2 overhead.
+
+### [2026-12-21 02:18] R1.0 — SeedLine `v1.0.0` Release Preparation & Packaging
+- **Status**: `done`
+- **Summary**:
+  - **Version bump**: Updated workspace `Cargo.toml` (`version = "1.0.0"`), updating all workspace crates (`seedline-core`, `seedline-ui`, `seedline-cli`) and `Cargo.lock` so `seedline.exe --version` outputs `seedline 1.0.0`.
+  - **Installer / Uninstaller & Reference Inno Setup Script**:
+    - Created Windows PowerShell 5.1-compatible `installer/install.ps1` installing `seedline.exe`, companion docs, `uninstall.ps1`, and bundled `skills/seedline/` to `%LOCALAPPDATA%\Programs\SeedLine\`, creating the Start Menu shortcut, registering a per-user Windows Installed Apps entry, and supporting `-DesktopShortcut`, `-Autostart`, `-AddToPath`, `-InstallSkill`, `-NoStartMenu`, and `-Launch`.
+    - Created Windows PowerShell 5.1-compatible `installer/uninstall.ps1` cleanly removing program binaries, Start Menu & Desktop shortcuts, User `PATH` entry, Windows Startup key, and Installed Apps entry while **preserving** `%APPDATA%\SeedLine\registry.json` and all user project `.project-log/` timelines by default (with explicit `-RemoveData` / `-RemoveSkills` opt-ins).
+    - Created reference Inno Setup 6 script `installer/SeedLine.iss` for building wizard-style `.exe` installers on CI or machines with `ISCC.exe`.
+  - **Documentation**: Rewrote `README.md` and created `CHANGELOG.md` documenting `v1.0.0` highlights, portable & PowerShell installer usage, desktop shortcuts, CLI commands, and multi-harness MCP (`seedline mcp`) + Universal Skill (`skills/seedline/`) configuration; added `/dist` to `.gitignore` and updated `AGENT_MAP.md` Quick Lookup Table.
+  - **Release Artifacts (`D:\Gemini work\SeedLine\dist\`)**:
+    - `SeedLine-v1.0.0-windows-x64.exe` (`2,294,784 bytes` / `2.19 MB`, SHA256: `f6bc8d9b3038554e152f6cc1149894c817e01a00f6d9389bfd111e36dce1102c`)
+    - `SeedLine-v1.0.0-windows-x64.zip` (`872,252 bytes` / `0.83 MB`, SHA256: `d1dbf78b3712f4d6e77719b1970a93a0c5af68a03064418c14232760a3c99845`) containing `seedline.exe`, `install.ps1`, `uninstall.ps1`, `README.md`, `CHANGELOG.md`, and `skills/seedline/{SKILL.md,AGENTS_SNIPPET.md}`
+    - `SHA256SUMS.txt` (`198 bytes`)
+- **Verification**:
+  - PowerShell 5.1 AST parser validated `installer/install.ps1` and `installer/uninstall.ps1` with 0 syntax errors.
+  - `cargo test` passed 44/44 tests with 0 warnings (`seedline-core`: 11, `seedline-ui`: 26, `seedline-cli`: 7).
+  - `cargo build --release` succeeded with 0 warnings; `target\release\seedline.exe --version` verified as `seedline 1.0.0`.
+  - Verified all `dist\` artifact sizes, `SHA256SUMS.txt` contents, and every entry inside `SeedLine-v1.0.0-windows-x64.zip`.
+- **Files Created / Changed**:
+  - `Cargo.toml`, `Cargo.lock`, `.gitignore`, `README.md`, `CHANGELOG.md`, `AGENT_MAP.md`, `DELIVERY.md`
+  - `installer/{install.ps1,uninstall.ps1,SeedLine.iss}`
+  - `dist/{SeedLine-v1.0.0-windows-x64.exe,SeedLine-v1.0.0-windows-x64.zip,SHA256SUMS.txt}` (git-ignored)
+- **Notes / Open Issues**: No `git push` or GitHub Release has been executed yet; standing by for final acceptance before tagging and publishing `v1.0.0`.

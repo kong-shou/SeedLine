@@ -3,9 +3,10 @@ use std::mem::{size_of, ManuallyDrop};
 use std::ptr::null_mut;
 
 use seedline_core::{
-    DockEdge, EventType, ProjectDetail, ProjectStatus, ProjectSummary, TimelineEvent, UiPreferences,
+    DockEdge, EventType, ProjectDetail, ProjectStatus, ProjectSummary, ThemeMode, TimelineEvent,
+    UiPreferences,
 };
-use windows::core::{w, Interface};
+use windows::core::{w, IUnknown, Interface, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -22,12 +23,14 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -41,11 +44,16 @@ use crate::anim::{lerp, lerp_rgba, subdivide_cubic_bezier, MotionEngine};
 use crate::layout::{
     compute_detail_view_layout, compute_drawer_regions, compute_event_card_rect,
     compute_list_view_layout, compute_pill_tip_cap_rect, compute_pill_visual_rect_animated,
-    compute_project_card_rect, PixelRect, PointF, RectF, DRAWER_BORDER_WIDTH, DRAWER_RADIUS,
+    compute_project_card_rect, compute_settings_view_layout, compute_text_link_rects, PixelRect,
+    PointF, ReadmePreviewSide, RectF, DRAWER_BORDER_WIDTH, DRAWER_RADIUS, README_FOOTER_HEIGHT,
+    README_HEADER_HEIGHT, README_RADIUS,
 };
+use crate::markdown::{flatten_spans, ListMarker, MarkdownDocument, MdBlock, MdSpan};
 use crate::model::{
-    event_type_label, format_short_timestamp, status_label, DagLayout, ProjectFilter,
-    TimelineViewMode,
+    compute_drawer_surface_alphas, event_type_label, format_github_link_text,
+    format_short_timestamp, opacity_to_ratio, readme_delay_ms_to_ratio, readme_lines_to_ratio,
+    status_label, DagLayout, ProjectFilter, ReadmePreviewContent, SettingsSlider, TimelineViewMode,
+    PROJECT_STATUSES,
 };
 use crate::theme::{Rgba, ThemePalette};
 
@@ -54,15 +62,28 @@ pub enum DrawerHoverTarget {
     None,
     Sigil,
     ThemeButton,
+    SettingsButton,
     CollapseButton,
     FilterTab(usize),
     ProjectCard(usize),
     BackButton,
+    StatusTab(usize),
+    GithubLink,
     CopyPromptButton,
     OpenFolderButton,
     OpenGithubButton,
     ViewTab(usize),
     DagNode(usize),
+    SettingsBackButton,
+    OpacitySlider,
+    BlurSlider,
+    SettingsAutoCollapse,
+    ReadmeDelaySlider,
+    ReadmeLinesSlider,
+    SettingsThemeLight,
+    SettingsThemeDark,
+    SettingsReducedMotion,
+    SettingsResetDefaults,
 }
 
 pub enum DrawerViewState<'a> {
@@ -79,6 +100,10 @@ pub enum DrawerViewState<'a> {
         dag_scroll_x: f32,
         dag_scroll_y: f32,
         selected_event_index: Option<usize>,
+    },
+    Settings {
+        active_slider: Option<SettingsSlider>,
+        scroll_y: f32,
     },
 }
 
@@ -109,6 +134,11 @@ pub struct Renderer {
     fmt_footer: IDWriteTextFormat,
     fmt_footer_right: IDWriteTextFormat,
     fmt_center_muted: IDWriteTextFormat,
+    fmt_md_h1: IDWriteTextFormat,
+    fmt_md_h2: IDWriteTextFormat,
+    fmt_md_h3: IDWriteTextFormat,
+    fmt_md_code: IDWriteTextFormat,
+    fmt_md_table: IDWriteTextFormat,
 }
 
 impl Renderer {
@@ -254,6 +284,47 @@ impl Renderer {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 DWRITE_WORD_WRAPPING_WRAP,
             )?;
+            let fmt_md_h1 = create_text_format(
+                &dwrite_factory,
+                16.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                DWRITE_WORD_WRAPPING_WRAP,
+            )?;
+            let fmt_md_h2 = create_text_format(
+                &dwrite_factory,
+                13.8,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                DWRITE_WORD_WRAPPING_WRAP,
+            )?;
+            let fmt_md_h3 = create_text_format(
+                &dwrite_factory,
+                12.4,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                DWRITE_WORD_WRAPPING_WRAP,
+            )?;
+            let fmt_md_code = create_text_format_with_family(
+                &dwrite_factory,
+                w!("Consolas"),
+                10.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                DWRITE_WORD_WRAPPING_WRAP,
+            )?;
+            let fmt_md_table = create_text_format(
+                &dwrite_factory,
+                10.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                DWRITE_WORD_WRAPPING_WRAP,
+            )?;
 
             Ok(Self {
                 d2d_factory,
@@ -273,6 +344,11 @@ impl Renderer {
                 fmt_footer,
                 fmt_footer_right,
                 fmt_center_muted,
+                fmt_md_h1,
+                fmt_md_h2,
+                fmt_md_h3,
+                fmt_md_code,
+                fmt_md_table,
             })
         }
     }
@@ -394,8 +470,14 @@ impl Renderer {
             let scale = state.motion.drawer_scale();
             let root_xform = mat_mul(mat_scale_about(scale, cx, cy), mat_translate(sx, sy));
 
-            let surface_brush = self.brush(palette.surface)?;
-            let surface2_brush = self.brush(palette.surface_2)?;
+            let alphas = compute_drawer_surface_alphas(
+                state.prefs.window_opacity,
+                state.prefs.backdrop_blur,
+            );
+            let card_alpha = alphas.card_overlay_alpha;
+
+            let surface_brush = self.brush(palette.surface.with_alpha(alphas.body_alpha))?;
+            let surface2_brush = self.brush(palette.surface_2.with_alpha(alphas.chrome_alpha))?;
             let border_brush = self.brush(palette.border)?;
             let gold_brush = self.brush(palette.gold.with_alpha(alpha))?;
 
@@ -422,8 +504,9 @@ impl Renderer {
                 self.dc_target.SetTransform(&root_xform);
                 self.dc_target.PushLayer(&layer_params, None);
 
-                // 1. Base backdrop
-                self.dc_target.FillRoundedRectangle(&outer_rr, &surface_brush);
+                // 1. Body backdrop only (disjoint from header & footer so alpha never double-stacks)
+                self.dc_target
+                    .FillRectangle(&regions.body.to_d2d(), &surface_brush);
 
                 // 2. Background decorative layer with delayed 4-6px vine parallax
                 let vine_px = state.motion.vine_parallax;
@@ -479,6 +562,7 @@ impl Renderer {
                         self.draw_project_list_view(
                             regions.body,
                             palette,
+                            card_alpha,
                             *filter,
                             projects,
                             *scroll_y,
@@ -499,6 +583,7 @@ impl Renderer {
                         self.draw_project_detail_view(
                             regions.body,
                             palette,
+                            card_alpha,
                             detail,
                             *mode,
                             *timeline_scroll_y,
@@ -509,6 +594,20 @@ impl Renderer {
                             state.hover,
                             state.motion,
                             body_xform,
+                        )?;
+                    }
+                    DrawerViewState::Settings {
+                        active_slider,
+                        scroll_y,
+                    } => {
+                        self.draw_settings_view(
+                            regions.body,
+                            palette,
+                            card_alpha,
+                            state.prefs,
+                            *active_slider,
+                            *scroll_y,
+                            state.hover,
                         )?;
                     }
                 }
@@ -589,11 +688,1133 @@ impl Renderer {
         })
     }
 
+    /// Measures the exact rendered DIP height of a parsed Markdown document for scrolling & scrollbar.
+    pub fn measure_readme_markdown_height(&self, doc: &MarkdownDocument, max_width: f32) -> f32 {
+        if doc.blocks.is_empty() {
+            return 0.0;
+        }
+        let w = max_width.max(24.0);
+        let total = self
+            .layout_or_draw_md_blocks(&doc.blocks, 0.0, 0.0, w, 0.0, 0.0, None)
+            .unwrap_or(0.0);
+        (total + 8.0).max(0.0)
+    }
+
+    fn create_rich_md_layout(
+        &self,
+        spans: &[MdSpan],
+        base_format: &IDWriteTextFormat,
+        base_size: f32,
+        max_width: f32,
+        default_bold: bool,
+        draw_palette: Option<ThemePalette>,
+    ) -> Result<(IDWriteTextLayout, f32, Vec<(u32, u32)>), String> {
+        let flat = flatten_spans(spans);
+        let max_w = max_width.max(12.0);
+        let wide: Vec<u16> = flat.text.encode_utf16().collect();
+
+        unsafe {
+            let layout = self
+                .dwrite_factory
+                .CreateTextLayout(&wide, base_format, max_w, 16000.0)
+                .map_err(|e| format!("CreateTextLayout(md) failed: {e}"))?;
+
+            if default_bold && !wide.is_empty() {
+                let full = DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: wide.len() as u32,
+                };
+                let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, full);
+            }
+
+            let mut code_ranges = Vec::new();
+
+            for &(start, len, st) in &flat.ranges {
+                let range = DWRITE_TEXT_RANGE {
+                    startPosition: start,
+                    length: len,
+                };
+                if st.bold {
+                    let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+                }
+                if st.italic {
+                    let _ = layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+                }
+                if st.strikethrough {
+                    let _ = layout.SetStrikethrough(true, range);
+                }
+                if st.code {
+                    let _ = layout.SetFontFamilyName(w!("Consolas"), range);
+                    let _ = layout.SetFontSize((base_size * 0.90).max(9.5), range);
+                    code_ranges.push((start, len));
+                }
+                if st.link {
+                    let _ = layout.SetUnderline(true, range);
+                }
+
+                if let Some(palette) = draw_palette {
+                    let override_color = if st.link {
+                        Some(palette.primary)
+                    } else if st.code {
+                        Some(palette.gold_deep)
+                    } else if st.strikethrough {
+                        Some(palette.text_subtle)
+                    } else {
+                        None
+                    };
+                    if let Some(color) = override_color {
+                        if let Ok(b) = self.brush(color) {
+                            if let Ok(unk) = b.cast::<IUnknown>() {
+                                let _ = layout.SetDrawingEffect(&unk, range);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            let height = if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.height.max(base_size + 2.0)
+            } else {
+                base_size + 4.0
+            };
+
+            Ok((layout, height, code_ranges))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rich_md_layout(
+        &self,
+        origin_x: f32,
+        origin_y: f32,
+        layout: &IDWriteTextLayout,
+        code_ranges: &[(u32, u32)],
+        default_color: Rgba,
+        palette: ThemePalette,
+        card_alpha: f32,
+    ) -> Result<(), String> {
+        unsafe {
+            if !code_ranges.is_empty() {
+                let pill_fill =
+                    self.brush(palette.surface_2.with_alpha((card_alpha + 0.14).min(0.95)))?;
+                let pill_border = self.brush(palette.border)?;
+
+                for &(start, len) in code_ranges {
+                    let mut actual_count: u32 = 0;
+                    let _ = layout.HitTestTextRange(start, len, 0.0, 0.0, None, &mut actual_count);
+                    if actual_count == 0 {
+                        continue;
+                    }
+                    let mut hits = vec![DWRITE_HIT_TEST_METRICS::default(); actual_count as usize];
+                    if layout
+                        .HitTestTextRange(start, len, 0.0, 0.0, Some(&mut hits), &mut actual_count)
+                        .is_ok()
+                    {
+                        for m in hits.iter().take(actual_count as usize) {
+                            if m.width <= 0.5 || m.height <= 0.5 {
+                                continue;
+                            }
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: RectF::new(
+                                    origin_x + m.left - 2.0,
+                                    origin_y + m.top - 0.5,
+                                    origin_x + m.left + m.width + 2.0,
+                                    origin_y + m.top + m.height + 0.5,
+                                )
+                                .to_d2d(),
+                                radiusX: 3.5,
+                                radiusY: 3.5,
+                            };
+                            self.dc_target.FillRoundedRectangle(&rr, &pill_fill);
+                            self.dc_target
+                                .DrawRoundedRectangle(&rr, &pill_border, 0.8, None);
+                        }
+                    }
+                }
+            }
+
+            let default_brush = self.brush(default_color)?;
+            self.dc_target.DrawTextLayout(
+                D2D_POINT_2F {
+                    x: origin_x,
+                    y: origin_y,
+                },
+                layout,
+                &default_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+        Ok(())
+    }
+
+    fn measure_plain_code_height(&self, code: &str, max_width: f32) -> (Option<IDWriteTextLayout>, f32) {
+        let max_w = max_width.max(16.0);
+        let wide: Vec<u16> = code.encode_utf16().collect();
+        if wide.is_empty() {
+            return (None, 15.0);
+        }
+        unsafe {
+            if let Ok(layout) =
+                self.dwrite_factory
+                    .CreateTextLayout(&wide, &self.fmt_md_code, max_w, 16000.0)
+            {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                let h = if layout.GetMetrics(&mut metrics).is_ok() {
+                    metrics.height.max(15.0)
+                } else {
+                    15.0
+                };
+                return (Some(layout), h);
+            }
+        }
+        (None, 15.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_or_draw_md_blocks(
+        &self,
+        blocks: &[MdBlock],
+        x: f32,
+        start_y: f32,
+        max_width: f32,
+        clip_top: f32,
+        clip_bottom: f32,
+        draw_ctx: Option<(ThemePalette, f32)>,
+    ) -> Result<f32, String> {
+        let mut y = start_y;
+        let palette_opt = draw_ctx.map(|(p, _)| p);
+
+        for (idx, block) in blocks.iter().enumerate() {
+            match block {
+                MdBlock::Heading { level, spans } => {
+                    if idx > 0 {
+                        y += if *level <= 2 { 5.0 } else { 3.0 };
+                    }
+                    let (fmt, base_size, default_bold) = match *level {
+                        1 => (&self.fmt_md_h1, 16.0, true),
+                        2 => (&self.fmt_md_h2, 13.8, true),
+                        3 => (&self.fmt_md_h3, 12.4, false),
+                        _ => (&self.fmt_body_top, 11.5, true),
+                    };
+                    let (layout, h, code_ranges) = self.create_rich_md_layout(
+                        spans,
+                        fmt,
+                        base_size,
+                        max_width,
+                        default_bold,
+                        palette_opt,
+                    )?;
+                    let rule_extra = if *level <= 2 { 5.0 } else { 0.0 };
+                    let block_bottom = y + h + rule_extra;
+
+                    if let Some((palette, card_alpha)) = draw_ctx {
+                        if block_bottom >= clip_top - 24.0 && y <= clip_bottom + 24.0 {
+                            let color = match *level {
+                                1 | 2 => palette.text,
+                                3 => palette.primary,
+                                _ => palette.text_muted,
+                            };
+                            self.draw_rich_md_layout(
+                                x,
+                                y,
+                                &layout,
+                                &code_ranges,
+                                color,
+                                palette,
+                                card_alpha,
+                            )?;
+                            if *level <= 2 {
+                                let line_y = y + h + 3.5;
+                                let line_color = if *level == 1 {
+                                    palette.gold.with_alpha(0.65)
+                                } else {
+                                    palette.border
+                                };
+                                let lb = self.brush(line_color)?;
+                                unsafe {
+                                    self.dc_target.DrawLine(
+                                        D2D_POINT_2F { x, y: line_y },
+                                        D2D_POINT_2F {
+                                            x: x + max_width,
+                                            y: line_y,
+                                        },
+                                        &lb,
+                                        if *level == 1 { 1.2 } else { 1.0 },
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    y = block_bottom + if *level <= 2 { 7.0 } else { 5.0 };
+                }
+
+                MdBlock::Paragraph { spans } => {
+                    let (layout, h, code_ranges) = self.create_rich_md_layout(
+                        spans,
+                        &self.fmt_body_top,
+                        11.5,
+                        max_width,
+                        false,
+                        palette_opt,
+                    )?;
+                    if let Some((palette, card_alpha)) = draw_ctx {
+                        if y + h >= clip_top - 24.0 && y <= clip_bottom + 24.0 {
+                            self.draw_rich_md_layout(
+                                x,
+                                y,
+                                &layout,
+                                &code_ranges,
+                                palette.text,
+                                palette,
+                                card_alpha,
+                            )?;
+                        }
+                    }
+                    y += h + 7.0;
+                }
+
+                MdBlock::CodeBlock { language, code } => {
+                    let pad_x = 10.0;
+                    let pad_y = 8.0;
+                    let lang_h = if language.is_some() { 14.0 } else { 0.0 };
+                    let inner_w = (max_width - pad_x * 2.0).max(20.0);
+                    let (layout_opt, code_h) = self.measure_plain_code_height(code, inner_w);
+                    let box_h = pad_y * 2.0 + lang_h + code_h;
+
+                    if let Some((palette, card_alpha)) = draw_ctx {
+                        if y + box_h >= clip_top - 24.0 && y <= clip_bottom + 24.0 {
+                            let box_rect = RectF::from_xywh(x, y, max_width, box_h);
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: box_rect.to_d2d(),
+                                radiusX: 9.0,
+                                radiusY: 9.0,
+                            };
+                            let bg = self.brush(
+                                palette.surface_2.with_alpha((card_alpha + 0.12).min(0.95)),
+                            )?;
+                            let border = self.brush(palette.border)?;
+                            unsafe {
+                                self.dc_target.FillRoundedRectangle(&rr, &bg);
+                                self.dc_target
+                                    .DrawRoundedRectangle(&rr, &border, 1.0, None);
+                            }
+
+                            if let Some(lang) = language {
+                                let lang_rect = RectF::new(
+                                    box_rect.left + pad_x,
+                                    box_rect.top + 4.0,
+                                    box_rect.right - pad_x,
+                                    box_rect.top + 4.0 + lang_h,
+                                );
+                                self.draw_text(
+                                    lang,
+                                    &self.fmt_small_right,
+                                    lang_rect,
+                                    palette.gold_deep,
+                                )?;
+                            }
+
+                            if let Some(layout) = layout_opt {
+                                let text_b = self.brush(palette.text)?;
+                                unsafe {
+                                    self.dc_target.DrawTextLayout(
+                                        D2D_POINT_2F {
+                                            x: box_rect.left + pad_x,
+                                            y: box_rect.top + pad_y + lang_h,
+                                        },
+                                        &layout,
+                                        &text_b,
+                                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    y += box_h + 8.0;
+                }
+
+                MdBlock::ListItem {
+                    depth,
+                    marker,
+                    spans,
+                } => {
+                    let indent = ((*depth).min(4) as f32) * 14.0;
+                    let marker_w = 18.0;
+                    let text_x = x + indent + marker_w;
+                    let text_w = (max_width - indent - marker_w).max(32.0);
+
+                    let (layout, h, code_ranges) = self.create_rich_md_layout(
+                        spans,
+                        &self.fmt_body_top,
+                        11.5,
+                        text_w,
+                        false,
+                        palette_opt,
+                    )?;
+                    let row_h = h.max(16.0);
+
+                    if let Some((palette, card_alpha)) = draw_ctx {
+                        if y + row_h >= clip_top - 24.0 && y <= clip_bottom + 24.0 {
+                            let mx = x + indent;
+                            match marker {
+                                ListMarker::Bullet => {
+                                    let dot_color = if *depth == 0 {
+                                        palette.primary
+                                    } else {
+                                        palette.gold
+                                    };
+                                    let b = self.brush(dot_color)?;
+                                    let dot = D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F {
+                                            x: mx + 7.5,
+                                            y: y + 8.0,
+                                        },
+                                        radiusX: if *depth == 0 { 2.5 } else { 2.1 },
+                                        radiusY: if *depth == 0 { 2.5 } else { 2.1 },
+                                    };
+                                    unsafe {
+                                        self.dc_target.FillEllipse(&dot, &b);
+                                    }
+                                }
+                                ListMarker::Number(n) => {
+                                    let label = format!("{n}.");
+                                    self.draw_text(
+                                        &label,
+                                        &self.fmt_small_right,
+                                        RectF::from_xywh(mx, y, marker_w - 4.0, 16.0),
+                                        palette.gold_deep,
+                                    )?;
+                                }
+                                ListMarker::TaskUnchecked => {
+                                    let cb = RectF::from_xywh(mx + 2.0, y + 2.5, 11.0, 11.0);
+                                    let rr = D2D1_ROUNDED_RECT {
+                                        rect: cb.to_d2d(),
+                                        radiusX: 3.0,
+                                        radiusY: 3.0,
+                                    };
+                                    let bg = self.brush(palette.surface.with_alpha(card_alpha))?;
+                                    let bd = self.brush(palette.border_strong)?;
+                                    unsafe {
+                                        self.dc_target.FillRoundedRectangle(&rr, &bg);
+                                        self.dc_target
+                                            .DrawRoundedRectangle(&rr, &bd, 1.2, None);
+                                    }
+                                }
+                                ListMarker::TaskChecked => {
+                                    let cb = RectF::from_xywh(mx + 2.0, y + 2.5, 11.0, 11.0);
+                                    let rr = D2D1_ROUNDED_RECT {
+                                        rect: cb.to_d2d(),
+                                        radiusX: 3.0,
+                                        radiusY: 3.0,
+                                    };
+                                    let bg = self.brush(palette.primary_soft)?;
+                                    let fg = self.brush(palette.primary)?;
+                                    unsafe {
+                                        self.dc_target.FillRoundedRectangle(&rr, &bg);
+                                        self.dc_target
+                                            .DrawRoundedRectangle(&rr, &fg, 1.2, None);
+                                        self.dc_target.DrawLine(
+                                            D2D_POINT_2F {
+                                                x: cb.left + 2.6,
+                                                y: cb.top + 5.7,
+                                            },
+                                            D2D_POINT_2F {
+                                                x: cb.left + 4.9,
+                                                y: cb.top + 8.1,
+                                            },
+                                            &fg,
+                                            1.5,
+                                            &self.round_stroke,
+                                        );
+                                        self.dc_target.DrawLine(
+                                            D2D_POINT_2F {
+                                                x: cb.left + 4.9,
+                                                y: cb.top + 8.1,
+                                            },
+                                            D2D_POINT_2F {
+                                                x: cb.left + 8.6,
+                                                y: cb.top + 3.4,
+                                            },
+                                            &fg,
+                                            1.5,
+                                            &self.round_stroke,
+                                        );
+                                    }
+                                }
+                            }
+
+                            let text_color = if matches!(marker, ListMarker::TaskChecked) {
+                                palette.text_muted
+                            } else {
+                                palette.text
+                            };
+                            self.draw_rich_md_layout(
+                                text_x,
+                                y,
+                                &layout,
+                                &code_ranges,
+                                text_color,
+                                palette,
+                                card_alpha,
+                            )?;
+                        }
+                    }
+                    y += row_h + 4.5;
+                }
+
+                MdBlock::BlockQuote { blocks: inner } => {
+                    let pad_left = 12.0;
+                    let pad_right = 8.0;
+                    let pad_top = 5.0;
+                    let inner_w = (max_width - pad_left - pad_right).max(32.0);
+                    let inner_h = self.layout_or_draw_md_blocks(
+                        inner,
+                        x + pad_left,
+                        y + pad_top,
+                        inner_w,
+                        clip_top,
+                        clip_bottom,
+                        None,
+                    )?;
+                    let box_h = (inner_h + pad_top).max(18.0);
+
+                    if let Some((palette, card_alpha)) = draw_ctx {
+                        if y + box_h >= clip_top - 24.0 && y <= clip_bottom + 24.0 {
+                            let bg_rr = D2D1_ROUNDED_RECT {
+                                rect: RectF::from_xywh(x, y, max_width, box_h).to_d2d(),
+                                radiusX: 6.0,
+                                radiusY: 6.0,
+                            };
+                            let bg_b = self.brush(
+                                palette
+                                    .primary_soft
+                                    .with_alpha((card_alpha * 0.52).clamp(0.16, 0.50)),
+                            )?;
+                            let bar_rr = D2D1_ROUNDED_RECT {
+                                rect: RectF::from_xywh(x, y + 1.5, 3.0, (box_h - 3.0).max(4.0))
+                                    .to_d2d(),
+                                radiusX: 1.5,
+                                radiusY: 1.5,
+                            };
+                            let bar_b = self.brush(palette.primary)?;
+                            unsafe {
+                                self.dc_target.FillRoundedRectangle(&bg_rr, &bg_b);
+                                self.dc_target.FillRoundedRectangle(&bar_rr, &bar_b);
+                            }
+
+                            let _ = self.layout_or_draw_md_blocks(
+                                inner,
+                                x + pad_left,
+                                y + pad_top,
+                                inner_w,
+                                clip_top,
+                                clip_bottom,
+                                draw_ctx,
+                            )?;
+                        }
+                    }
+                    y += box_h + 7.0;
+                }
+
+                MdBlock::ThematicBreak => {
+                    let h = 12.0;
+                    if let Some((palette, _)) = draw_ctx {
+                        if y + h >= clip_top - 16.0 && y <= clip_bottom + 16.0 {
+                            let ly = y + 6.0;
+                            let lb = self.brush(palette.border)?;
+                            unsafe {
+                                self.dc_target.DrawLine(
+                                    D2D_POINT_2F { x, y: ly },
+                                    D2D_POINT_2F {
+                                        x: x + max_width,
+                                        y: ly,
+                                    },
+                                    &lb,
+                                    1.0,
+                                    None,
+                                );
+                            }
+                            let cx = x + max_width * 0.5;
+                            if let Ok(diamond) = self.build_diamond_path(cx, ly, 2.6) {
+                                let gb = self.brush(palette.gold)?;
+                                unsafe {
+                                    self.dc_target.FillGeometry(&diamond, &gb, None);
+                                }
+                            }
+                        }
+                    }
+                    y += h + 4.0;
+                }
+
+                MdBlock::Table { headers, rows } => {
+                    let col_count = headers
+                        .len()
+                        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+                        .max(1);
+                    let col_w = max_width / col_count as f32;
+                    let pad_x = 6.0;
+                    let pad_y = 5.0;
+                    let cell_w = (col_w - pad_x * 2.0).max(16.0);
+
+                    // Pre-build header & body layouts to guarantee exact row heights
+                    let mut header_cells = Vec::with_capacity(col_count);
+                    let mut header_h: f32 = 0.0;
+                    if !headers.is_empty() {
+                        let mut max_h: f32 = 14.0;
+                        for c in 0..col_count {
+                            let spans = headers.get(c).map(|v| v.as_slice()).unwrap_or(&[]);
+                            let (layout, h, code_ranges) = self.create_rich_md_layout(
+                                spans,
+                                &self.fmt_md_table,
+                                10.5,
+                                cell_w,
+                                true,
+                                palette_opt,
+                            )?;
+                            max_h = max_h.max(h);
+                            header_cells.push((layout, code_ranges));
+                        }
+                        header_h = max_h + pad_y * 2.0;
+                    }
+
+                    let mut body_rows = Vec::with_capacity(rows.len());
+                    let mut total_body_h: f32 = 0.0;
+                    for row in rows {
+                        let mut cells = Vec::with_capacity(col_count);
+                        let mut max_h: f32 = 14.0;
+                        for c in 0..col_count {
+                            let spans = row.get(c).map(|v| v.as_slice()).unwrap_or(&[]);
+                            let (layout, h, code_ranges) = self.create_rich_md_layout(
+                                spans,
+                                &self.fmt_md_table,
+                                10.5,
+                                cell_w,
+                                false,
+                                palette_opt,
+                            )?;
+                            max_h = max_h.max(h);
+                            cells.push((layout, code_ranges));
+                        }
+                        let row_h = max_h + pad_y * 2.0;
+                        total_body_h += row_h;
+                        body_rows.push((row_h, cells));
+                    }
+
+                    let table_h = header_h + total_body_h;
+
+                    if let Some((palette, card_alpha)) = draw_ctx {
+                        if y + table_h >= clip_top - 24.0 && y <= clip_bottom + 24.0 {
+                            let table_rect = RectF::from_xywh(x, y, max_width, table_h);
+                            let outer_rr = D2D1_ROUNDED_RECT {
+                                rect: table_rect.to_d2d(),
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            };
+                            let border_b = self.brush(palette.border)?;
+                            let head_bg = self.brush(
+                                palette.surface_2.with_alpha((card_alpha + 0.14).min(0.95)),
+                            )?;
+                            let alt_bg = self.brush(
+                                palette
+                                    .surface_2
+                                    .with_alpha((card_alpha * 0.45).clamp(0.08, 0.45)),
+                            )?;
+
+                            let clip_geo = unsafe {
+                                self.d2d_factory
+                                    .CreateRoundedRectangleGeometry(&outer_rr)
+                                    .map_err(|e| format!("CreateRoundedRectangleGeometry(table) failed: {e}"))?
+                            };
+                            let clip_mask: ID2D1Geometry = clip_geo
+                                .cast()
+                                .map_err(|e| format!("cast table clip failed: {e}"))?;
+                            let mut t_layer = D2D1_LAYER_PARAMETERS {
+                                contentBounds: table_rect.to_d2d(),
+                                geometricMask: ManuallyDrop::new(Some(clip_mask)),
+                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                maskTransform: Matrix3x2::identity(),
+                                opacity: 1.0,
+                                opacityBrush: ManuallyDrop::new(None),
+                                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                            };
+
+                            unsafe {
+                                self.dc_target.PushLayer(&t_layer, None);
+                            }
+
+                            let mut row_y = y;
+                            if header_h > 0.0 {
+                                unsafe {
+                                    self.dc_target.FillRectangle(
+                                        &RectF::from_xywh(x, row_y, max_width, header_h).to_d2d(),
+                                        &head_bg,
+                                    );
+                                }
+                                for (c, (layout, code_ranges)) in header_cells.iter().enumerate() {
+                                    self.draw_rich_md_layout(
+                                        x + (c as f32) * col_w + pad_x,
+                                        row_y + pad_y,
+                                        layout,
+                                        code_ranges,
+                                        palette.text,
+                                        palette,
+                                        card_alpha,
+                                    )?;
+                                }
+                                row_y += header_h;
+                            }
+
+                            for (r_idx, (row_h, cells)) in body_rows.iter().enumerate() {
+                                unsafe {
+                                    if r_idx % 2 == 1 {
+                                        self.dc_target.FillRectangle(
+                                            &RectF::from_xywh(x, row_y, max_width, *row_h).to_d2d(),
+                                            &alt_bg,
+                                        );
+                                    }
+                                    self.dc_target.DrawLine(
+                                        D2D_POINT_2F { x, y: row_y },
+                                        D2D_POINT_2F {
+                                            x: x + max_width,
+                                            y: row_y,
+                                        },
+                                        &border_b,
+                                        0.9,
+                                        None,
+                                    );
+                                }
+                                for (c, (layout, code_ranges)) in cells.iter().enumerate() {
+                                    self.draw_rich_md_layout(
+                                        x + (c as f32) * col_w + pad_x,
+                                        row_y + pad_y,
+                                        layout,
+                                        code_ranges,
+                                        palette.text,
+                                        palette,
+                                        card_alpha,
+                                    )?;
+                                }
+                                row_y += *row_h;
+                            }
+
+                            // Vertical column dividers
+                            unsafe {
+                                for c in 1..col_count {
+                                    let vx = x + (c as f32) * col_w;
+                                    self.dc_target.DrawLine(
+                                        D2D_POINT_2F { x: vx, y },
+                                        D2D_POINT_2F {
+                                            x: vx,
+                                            y: y + table_h,
+                                        },
+                                        &border_b,
+                                        0.85,
+                                        None,
+                                    );
+                                }
+                                self.dc_target.PopLayer();
+                                ManuallyDrop::drop(&mut t_layer.geometricMask);
+                                self.dc_target
+                                    .DrawRoundedRectangle(&outer_rr, &border_b, 1.0, None);
+                            }
+                        }
+                    }
+
+                    y += table_h + 8.0;
+                }
+            }
+        }
+
+        Ok((y - start_y).max(0.0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_readme_preview(
+        &self,
+        hwnd: HWND,
+        rect: PixelRect,
+        dpi_scale: f32,
+        palette: ThemePalette,
+        prefs: &UiPreferences,
+        content: &ReadmePreviewContent,
+        scroll_y: f32,
+        side: ReadmePreviewSide,
+        alpha: f32,
+        slide_dips: f32,
+    ) -> Result<(), String> {
+        let w_dips = rect.width() as f32 / dpi_scale;
+        let h_dips = rect.height() as f32 / dpi_scale;
+
+        self.present_layered(hwnd, rect, dpi_scale, || {
+            if alpha <= 0.005 {
+                return Ok(());
+            }
+
+            let inset = DRAWER_BORDER_WIDTH * 0.5 + 0.5;
+            let frame = RectF::new(
+                inset,
+                inset,
+                (w_dips - inset).max(inset + 1.0),
+                (h_dips - inset).max(inset + 1.0),
+            );
+            let outer_rr = D2D1_ROUNDED_RECT {
+                rect: frame.to_d2d(),
+                radiusX: README_RADIUS,
+                radiusY: README_RADIUS,
+            };
+
+            let header = RectF::new(
+                frame.left,
+                frame.top,
+                frame.right,
+                (frame.top + README_HEADER_HEIGHT).min(frame.bottom),
+            );
+            let footer = RectF::new(
+                frame.left,
+                (frame.bottom - README_FOOTER_HEIGHT).max(header.bottom),
+                frame.right,
+                frame.bottom,
+            );
+            let body = RectF::new(frame.left, header.bottom, frame.right, footer.top);
+
+            let dx = match side {
+                ReadmePreviewSide::Left => slide_dips,
+                ReadmePreviewSide::Right => -slide_dips,
+            };
+            let root_xform = mat_translate(dx, 0.0);
+
+            let alphas = compute_drawer_surface_alphas(prefs.window_opacity, prefs.backdrop_blur);
+            let body_brush = self.brush(palette.surface.with_alpha(alphas.body_alpha))?;
+            let chrome_brush = self.brush(palette.surface_2.with_alpha(alphas.chrome_alpha))?;
+            let border_brush = self.brush(palette.border)?;
+            let gold_brush = self.brush(palette.gold.with_alpha(alpha))?;
+
+            let clip_geo = unsafe {
+                self.d2d_factory
+                    .CreateRoundedRectangleGeometry(&outer_rr)
+                    .map_err(|e| format!("CreateRoundedRectangleGeometry(readme) failed: {e}"))?
+            };
+            let clip_mask: ID2D1Geometry = clip_geo
+                .cast()
+                .map_err(|e| format!("cast readme clip geometry failed: {e}"))?;
+
+            let mut layer_params = D2D1_LAYER_PARAMETERS {
+                contentBounds: frame.to_d2d(),
+                geometricMask: ManuallyDrop::new(Some(clip_mask)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: alpha,
+                opacityBrush: ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+
+            unsafe {
+                self.dc_target.SetTransform(&root_xform);
+                self.dc_target.PushLayer(&layer_params, None);
+
+                // Disjoint body / header / footer surfaces (never double-stacked)
+                self.dc_target.FillRectangle(&body.to_d2d(), &body_brush);
+                self.dc_target.FillRectangle(&header.to_d2d(), &chrome_brush);
+                self.dc_target.FillRectangle(&footer.to_d2d(), &chrome_brush);
+
+                // Faint botanical corner motif inside body
+                let halo_b = self.brush(palette.moss.with_alpha(0.07))?;
+                let halo = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: body.right - 26.0,
+                        y: body.bottom - 24.0,
+                    },
+                    radiusX: 54.0,
+                    radiusY: 54.0,
+                };
+                self.dc_target.DrawEllipse(&halo, &halo_b, 1.0, None);
+
+                // Header & footer dividers
+                self.dc_target.DrawLine(
+                    D2D_POINT_2F { x: header.left, y: header.bottom },
+                    D2D_POINT_2F { x: header.right, y: header.bottom },
+                    &border_brush,
+                    1.0,
+                    None,
+                );
+                self.dc_target.DrawLine(
+                    D2D_POINT_2F { x: footer.left, y: footer.top },
+                    D2D_POINT_2F { x: footer.right, y: footer.top },
+                    &border_brush,
+                    1.0,
+                    None,
+                );
+
+                // Header: Project Name + README.md badge + Line count badge
+                let lines_badge_text = if !content.exists {
+                    "未找到".to_string()
+                } else if content.truncated {
+                    format!("{}/{} 行", content.shown_lines, content.total_lines)
+                } else {
+                    format!("{} 行", content.shown_lines)
+                };
+                let lines_badge_w = 64.0;
+                let file_badge_w = 72.0;
+                let lines_rect = RectF::from_xywh(
+                    header.right - 12.0 - lines_badge_w,
+                    header.top + (header.height() - 20.0) * 0.5,
+                    lines_badge_w,
+                    20.0,
+                );
+                let file_rect = RectF::from_xywh(
+                    lines_rect.left - 6.0 - file_badge_w,
+                    header.top + (header.height() - 20.0) * 0.5,
+                    file_badge_w,
+                    20.0,
+                );
+                let title_rect = RectF::new(
+                    header.left + 12.0,
+                    header.top + 4.0,
+                    (file_rect.left - 8.0).max(header.left + 32.0),
+                    header.bottom - 4.0,
+                );
+
+                self.draw_text(
+                    &content.project_name,
+                    &self.fmt_card_title,
+                    title_rect,
+                    palette.text,
+                )?;
+                self.draw_pill_badge(
+                    file_rect,
+                    "README.md",
+                    palette.primary,
+                    palette.primary_soft,
+                )?;
+                self.draw_pill_badge(
+                    lines_rect,
+                    &lines_badge_text,
+                    palette.gold_deep,
+                    palette.gold_soft,
+                )?;
+
+                // Body content (clipped scrollable text)
+                let pad_x = 14.0;
+                let pad_y = 10.0;
+                let text_viewport = RectF::new(
+                    body.left + pad_x,
+                    body.top + pad_y,
+                    body.right - pad_x - 6.0,
+                    (body.bottom - pad_y).max(body.top + pad_y + 1.0),
+                );
+
+                self.dc_target.PushAxisAlignedClip(
+                    &text_viewport.to_d2d(),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+                let body_res = (|| -> Result<(), String> {
+                    if !content.exists {
+                        self.draw_text(
+                            "项目根目录尚未找到 README.md\n\n使用 SeedLine 创建项目或补充 README.md 后，悬停项目卡片即可在此预览。",
+                            &self.fmt_center_muted,
+                            text_viewport,
+                            palette.text_muted,
+                        )?;
+                        return Ok(());
+                    }
+                    if content.display_text.trim().is_empty() || content.document.blocks.is_empty() {
+                        self.draw_text(
+                            "README.md 当前为空",
+                            &self.fmt_center_muted,
+                            text_viewport,
+                            palette.text_subtle,
+                        )?;
+                        return Ok(());
+                    }
+
+                    let _ = self.layout_or_draw_md_blocks(
+                        &content.document.blocks,
+                        text_viewport.left,
+                        text_viewport.top - scroll_y,
+                        text_viewport.width(),
+                        text_viewport.top,
+                        text_viewport.bottom,
+                        Some((palette, alphas.card_overlay_alpha)),
+                    )?;
+                    Ok(())
+                })();
+                self.dc_target.PopAxisAlignedClip();
+                body_res?;
+
+                // Slim scrollbar indicator when README overflows
+                if content.exists && !content.document.blocks.is_empty() {
+                    let content_h = self.measure_readme_markdown_height(
+                        &content.document,
+                        text_viewport.width(),
+                    );
+                    if content_h > text_viewport.height() + 1.0 {
+                        let max_scroll = (content_h - text_viewport.height()).max(1.0);
+                        let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+                        let thumb_h =
+                            (text_viewport.height() * (text_viewport.height() / content_h))
+                                .clamp(24.0, text_viewport.height());
+                        let thumb_y =
+                            text_viewport.top + (text_viewport.height() - thumb_h) * frac;
+                        let sb_x = body.right - 7.0;
+                        let sb_rr = D2D1_ROUNDED_RECT {
+                            rect: RectF::from_xywh(sb_x, thumb_y, 3.0, thumb_h).to_d2d(),
+                            radiusX: 1.5,
+                            radiusY: 1.5,
+                        };
+                        let sb_brush = self.brush(palette.gold.with_alpha(0.65))?;
+                        self.dc_target.FillRoundedRectangle(&sb_rr, &sb_brush);
+                    }
+                }
+
+                // Footer status / truncation hint
+                let footer_left = if !content.exists {
+                    "暂无 README.md 可预览".to_string()
+                } else if content.truncated {
+                    format!("仅显示前 {} 行（共 {} 行）", content.shown_lines, content.total_lines)
+                } else {
+                    format!("已展示全部 {} 行", content.shown_lines)
+                };
+                let mid = (footer.left + footer.right) * 0.56;
+                self.draw_text(
+                    &footer_left,
+                    &self.fmt_footer,
+                    RectF::new(footer.left + 12.0, footer.top, mid, footer.bottom),
+                    if content.truncated {
+                        palette.gold_deep
+                    } else {
+                        palette.text_subtle
+                    },
+                )?;
+                self.draw_text(
+                    "Ctrl+滚轮滚动",
+                    &self.fmt_footer_right,
+                    RectF::new(mid, footer.top, footer.right - 12.0, footer.bottom),
+                    palette.text_subtle,
+                )?;
+
+                self.dc_target.PopLayer();
+                ManuallyDrop::drop(&mut layer_params.geometricMask);
+
+                self.dc_target.DrawRoundedRectangle(
+                    &outer_rr,
+                    &gold_brush,
+                    DRAWER_BORDER_WIDTH,
+                    None,
+                );
+                self.dc_target.SetTransform(&Matrix3x2::identity());
+            }
+
+            Ok(())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_readme_connector(
+        &self,
+        hwnd: HWND,
+        rect: PixelRect,
+        dpi_scale: f32,
+        palette: ThemePalette,
+        side: ReadmePreviewSide,
+        card_anchor_y_dips: f32,
+        drawer_anchor_y_dips: f32,
+        alpha: f32,
+    ) -> Result<(), String> {
+        let w_dips = rect.width() as f32 / dpi_scale;
+        let _h_dips = rect.height() as f32 / dpi_scale;
+
+        self.present_layered(hwnd, rect, dpi_scale, || {
+            if alpha <= 0.005 {
+                return Ok(());
+            }
+
+            let pad = 6.0;
+            let (p_card, p_drawer) = match side {
+                ReadmePreviewSide::Left => (
+                    PointF { x: pad, y: card_anchor_y_dips },
+                    PointF { x: (w_dips - pad).max(pad + 4.0), y: drawer_anchor_y_dips },
+                ),
+                ReadmePreviewSide::Right => (
+                    PointF { x: (w_dips - pad).max(pad + 4.0), y: card_anchor_y_dips },
+                    PointF { x: pad, y: drawer_anchor_y_dips },
+                ),
+            };
+            let mid_x = (p_card.x + p_drawer.x) * 0.5;
+            let curve = self.build_vine_path(
+                p_card,
+                &[(
+                    PointF { x: mid_x, y: p_card.y },
+                    PointF { x: mid_x, y: p_drawer.y },
+                    p_drawer,
+                )],
+            )?;
+
+            let glow_b = self.brush(palette.primary.with_alpha(0.28 * alpha))?;
+            let line_b = self.brush(palette.gold.with_alpha(0.95 * alpha))?;
+            let dot_fill = self.brush(palette.primary.with_alpha(alpha))?;
+            let dot_ring = self.brush(palette.gold.with_alpha(alpha))?;
+            let ear_fill = self.brush(palette.gold.with_alpha(alpha))?;
+
+            unsafe {
+                self.dc_target
+                    .DrawGeometry(&curve, &glow_b, 3.6, &self.round_stroke);
+                self.dc_target
+                    .DrawGeometry(&curve, &line_b, 1.7, &self.round_stroke);
+
+                // Card-edge gold connection ear
+                let card_dot = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: p_card.x, y: p_card.y },
+                    radiusX: 2.8,
+                    radiusY: 2.8,
+                };
+                self.dc_target.FillEllipse(&card_dot, &ear_fill);
+
+                // Drawer-side emerald + gold anchor dot pointing at the hovered project card
+                let drawer_dot = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: p_drawer.x, y: p_drawer.y },
+                    radiusX: 3.4,
+                    radiusY: 3.4,
+                };
+                self.dc_target.FillEllipse(&drawer_dot, &dot_fill);
+                self.dc_target.DrawEllipse(&drawer_dot, &dot_ring, 1.2, None);
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Measures the exact rendered DIP width of a single-line `fmt_small` string via DirectWrite
+    /// `IDWriteTextLayout::GetMetrics()`, clamped to `max_width`.
+    pub fn measure_small_text_width(&self, text: &str, max_width: f32, max_height: f32) -> f32 {
+        let max_w = max_width.max(1.0);
+        let max_h = max_height.max(1.0);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return 0.0;
+        }
+        unsafe {
+            if let Ok(layout) =
+                self.dwrite_factory
+                    .CreateTextLayout(&wide, &self.fmt_small, max_w, max_h)
+            {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    let measured = metrics.width.max(metrics.widthIncludingTrailingWhitespace);
+                    return measured.clamp(0.0, max_w);
+                }
+            }
+        }
+        max_w
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_project_list_view(
         &self,
         body: RectF,
         palette: ThemePalette,
+        card_alpha: f32,
         active_filter: ProjectFilter,
         projects: &[&ProjectSummary],
         scroll_y: f32,
@@ -609,7 +1830,7 @@ impl Renderer {
             radiusX: 9.0,
             radiusY: 9.0,
         };
-        let bar_bg = self.brush(palette.surface_2)?;
+        let bar_bg = self.brush(palette.surface_2.with_alpha(card_alpha))?;
         let border_brush = self.brush(palette.border)?;
         unsafe {
             self.dc_target.FillRoundedRectangle(&bar_rr, &bar_bg);
@@ -679,7 +1900,7 @@ impl Renderer {
                     radiusX: 12.0,
                     radiusY: 12.0,
                 };
-                let bg = self.brush(palette.surface.with_alpha(0.92))?;
+                let bg = self.brush(palette.surface.with_alpha(card_alpha))?;
                 unsafe {
                     self.dc_target.FillRoundedRectangle(&rr, &bg);
                     self.dc_target
@@ -718,8 +1939,8 @@ impl Renderer {
                     radiusY: 12.0,
                 };
                 let bg = self.brush(lerp_rgba(
-                    palette.surface.with_alpha(0.92),
-                    palette.surface_hover.with_alpha(0.96),
+                    palette.surface.with_alpha(card_alpha),
+                    palette.surface_hover.with_alpha((card_alpha + 0.10).min(0.96)),
                     hover_t,
                 ))?;
                 let card_border = self.brush(lerp_rgba(palette.border, palette.gold, hover_t))?;
@@ -820,6 +2041,7 @@ impl Renderer {
         &self,
         body: RectF,
         palette: ThemePalette,
+        card_alpha: f32,
         detail: &ProjectDetail,
         mode: TimelineViewMode,
         timeline_scroll_y: f32,
@@ -833,19 +2055,20 @@ impl Renderer {
     ) -> Result<(), String> {
         let layout = compute_detail_view_layout(body);
         let p = &detail.project;
+        let border_brush = self.brush(palette.border)?;
 
         // 1. Sub-header: Back button + Project Name + Status badge
         let back_hovered = hover == DrawerHoverTarget::BackButton;
         self.draw_button(
             layout.back_button,
             "← 列表",
-            if back_hovered { palette.surface_hover } else { palette.surface },
+            if back_hovered { palette.surface_hover } else { palette.surface.with_alpha(card_alpha) },
             if back_hovered { palette.gold } else { palette.border },
             palette.text,
         )?;
 
         let (st_fg, st_bg) = status_colors(p.status, palette);
-        let st_rect = RectF::from_xywh(layout.title_area.right - 52.0, layout.title_area.top + 4.0, 52.0, 20.0);
+        let st_rect = RectF::from_xywh(layout.title_area.right - 52.0, layout.title_area.top + 3.0, 52.0, 20.0);
         let name_rect = RectF::new(
             layout.title_area.left,
             layout.title_area.top,
@@ -855,14 +2078,66 @@ impl Renderer {
         self.draw_text(&p.name, &self.fmt_card_title, name_rect, palette.text)?;
         self.draw_pill_badge(st_rect, status_label(p.status), st_fg, st_bg)?;
 
-        // 2. Metadata card + 3 quick action buttons
+        // 2. Compact Project Status Segmented Control (维护中 / 已暂停 / 已归档) with sliding pill
+        let st_bar_rr = D2D1_ROUNDED_RECT {
+            rect: layout.status_bar.to_d2d(),
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        let surface2_b = self.brush(palette.surface_2.with_alpha(card_alpha))?;
+        unsafe {
+            self.dc_target.FillRoundedRectangle(&st_bar_rr, &surface2_b);
+            self.dc_target
+                .DrawRoundedRectangle(&st_bar_rr, &border_brush, 1.0, None);
+        }
+
+        if let DrawerHoverTarget::StatusTab(hi) = hover {
+            if let Some(&tab_rect) = layout.status_tabs.get(hi) {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: tab_rect.to_d2d(),
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                let hb = self.brush(palette.surface_hover)?;
+                unsafe {
+                    self.dc_target.FillRoundedRectangle(&rr, &hb);
+                }
+            }
+        }
+
+        let st_pill = interpolate_tab_rect(&layout.status_tabs, motion.status_pos.value);
+        let st_pill_rr = D2D1_ROUNDED_RECT {
+            rect: st_pill.to_d2d(),
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        let (active_st_fg, active_st_bg) = status_colors(p.status, palette);
+        let st_fill_b = self.brush(active_st_bg)?;
+        let st_border_b = self.brush(active_st_fg)?;
+        unsafe {
+            self.dc_target.FillRoundedRectangle(&st_pill_rr, &st_fill_b);
+            self.dc_target
+                .DrawRoundedRectangle(&st_pill_rr, &st_border_b, 1.0, None);
+        }
+
+        for (i, status) in PROJECT_STATUSES.iter().enumerate() {
+            let tab_rect = layout.status_tabs[i];
+            let selected = *status == p.status;
+            let fg = if selected {
+                active_st_fg
+            } else {
+                palette.text_muted
+            };
+            self.draw_text(status_label(*status), &self.fmt_badge, tab_rect, fg)?;
+        }
+
+        // 3. Metadata card + clickable GitHub URL text + 3 quick action buttons
         let meta_rr = D2D1_ROUNDED_RECT {
             rect: layout.meta_card.to_d2d(),
             radiusX: 12.0,
             radiusY: 12.0,
         };
-        let card_bg = self.brush(palette.surface.with_alpha(0.93))?;
-        let border_brush = self.brush(palette.border)?;
+        let card_bg = self.brush(palette.surface.with_alpha(card_alpha))?;
         unsafe {
             self.dc_target.FillRoundedRectangle(&meta_rr, &card_bg);
             self.dc_target
@@ -879,20 +2154,41 @@ impl Renderer {
         self.draw_text(
             &path_label,
             &self.fmt_small,
-            RectF::new(m_left, layout.meta_card.top + 8.0, m_right, layout.meta_card.top + 25.0),
+            RectF::new(m_left, layout.meta_card.top + 7.0, m_right, layout.meta_card.top + 24.0),
             if detail.path_exists { palette.text_muted } else { palette.fix },
         )?;
 
-        let gh_label = match &p.github_url {
-            Some(url) => format!("GitHub：{url}"),
-            None => "GitHub：尚未关联仓库".to_string(),
+        let has_gh = p.github_url.is_some();
+        let gh_link_hovered = has_gh && hover == DrawerHoverTarget::GithubLink;
+        let (gh_label, gh_color) = match &p.github_url {
+            Some(url) => (
+                format_github_link_text(url),
+                if gh_link_hovered { palette.primary } else { palette.push },
+            ),
+            None => ("GitHub：尚未关联仓库".to_string(), palette.text_subtle),
         };
-        self.draw_text(
-            &gh_label,
-            &self.fmt_small,
-            RectF::new(m_left, layout.meta_card.top + 26.0, m_right, layout.meta_card.top + 43.0),
-            if p.github_url.is_some() { palette.push } else { palette.text_subtle },
-        )?;
+        self.draw_text(&gh_label, &self.fmt_small, layout.github_link, gh_color)?;
+        if gh_link_hovered {
+            let measured_w = self.measure_small_text_width(
+                &gh_label,
+                layout.github_link.width(),
+                layout.github_link.height(),
+            );
+            let (underline_rect, _) = compute_text_link_rects(layout.github_link, measured_w, 6.0);
+            if underline_rect.width() > 0.5 {
+                let ul_brush = self.brush(palette.primary)?;
+                let ul_y = underline_rect.bottom - 1.5;
+                unsafe {
+                    self.dc_target.DrawLine(
+                        D2D_POINT_2F { x: underline_rect.left, y: ul_y },
+                        D2D_POINT_2F { x: underline_rect.right, y: ul_y },
+                        &ul_brush,
+                        1.0,
+                        None,
+                    );
+                }
+            }
+        }
 
         let time_line = format!(
             "创建 {} · 更新 {}",
@@ -902,7 +2198,7 @@ impl Renderer {
         self.draw_text(
             &time_line,
             &self.fmt_small,
-            RectF::new(m_left, layout.meta_card.top + 44.0, m_right, layout.meta_card.top + 61.0),
+            RectF::new(m_left, layout.meta_card.top + 43.0, m_right, layout.meta_card.top + 60.0),
             palette.text_subtle,
         )?;
 
@@ -910,7 +2206,7 @@ impl Renderer {
         self.draw_text(
             &maint_line,
             &self.fmt_small,
-            RectF::new(m_left, layout.meta_card.top + 62.0, m_right, layout.meta_card.top + 79.0),
+            RectF::new(m_left, layout.meta_card.top + 61.0, m_right, layout.meta_card.top + 78.0),
             palette.text_muted,
         )?;
 
@@ -930,35 +2226,33 @@ impl Renderer {
         self.draw_button(
             layout.btn_open_folder,
             "打开目录",
-            if folder_hovered { palette.surface_hover } else { palette.surface_2 },
+            if folder_hovered { palette.surface_hover } else { palette.surface_2.with_alpha(card_alpha) },
             if folder_hovered { palette.gold } else { palette.border },
             palette.text,
         )?;
 
         // Quick action 3: Open GitHub URL
-        let has_gh = p.github_url.is_some();
         let gh_hovered = has_gh && hover == DrawerHoverTarget::OpenGithubButton;
         self.draw_button(
             layout.btn_open_github,
-            "GitHub",
+            "GitHub ↗",
             if gh_hovered {
                 palette.push_soft
             } else if has_gh {
-                palette.surface_2
+                palette.surface_2.with_alpha(card_alpha)
             } else {
-                palette.surface
+                palette.surface.with_alpha(card_alpha * 0.85)
             },
             if gh_hovered { palette.push } else { palette.border },
             if has_gh { palette.push } else { palette.text_subtle },
         )?;
 
-        // 3. Dual timeline segmented switcher with sliding indicator (`180ms ease-out`)
+        // 4. Dual timeline segmented switcher with sliding indicator (`180ms ease-out`)
         let sw_rr = D2D1_ROUNDED_RECT {
             rect: layout.view_switcher.to_d2d(),
             radiusX: 9.0,
             radiusY: 9.0,
         };
-        let surface2_b = self.brush(palette.surface_2)?;
         unsafe {
             self.dc_target.FillRoundedRectangle(&sw_rr, &surface2_b);
             self.dc_target
@@ -1010,6 +2304,7 @@ impl Renderer {
                 self.draw_vertical_timeline(
                     layout.timeline_viewport,
                     palette,
+                    card_alpha,
                     &detail.events,
                     timeline_scroll_y,
                 )?;
@@ -1019,6 +2314,7 @@ impl Renderer {
                     layout.dag_canvas,
                     layout.dag_inspector,
                     palette,
+                    card_alpha,
                     &detail.events,
                     dag,
                     dag_scroll_x,
@@ -1038,6 +2334,7 @@ impl Renderer {
         &self,
         viewport: RectF,
         palette: ThemePalette,
+        card_alpha: f32,
         events: &[TimelineEvent],
         scroll_y: f32,
     ) -> Result<(), String> {
@@ -1106,7 +2403,7 @@ impl Renderer {
                     radiusX: 11.0,
                     radiusY: 11.0,
                 };
-                let bg = self.brush(palette.surface.with_alpha(0.93))?;
+                let bg = self.brush(palette.surface.with_alpha(card_alpha))?;
                 unsafe {
                     self.dc_target.FillRoundedRectangle(&card_rr, &bg);
                     self.dc_target
@@ -1176,6 +2473,7 @@ impl Renderer {
         canvas: RectF,
         inspector: RectF,
         palette: ThemePalette,
+        card_alpha: f32,
         events: &[TimelineEvent],
         dag: &DagLayout,
         scroll_x: f32,
@@ -1190,7 +2488,7 @@ impl Renderer {
             radiusX: 12.0,
             radiusY: 12.0,
         };
-        let canvas_bg = self.brush(palette.surface_2.with_alpha(0.76))?;
+        let canvas_bg = self.brush(palette.surface_2.with_alpha((card_alpha * 0.85).clamp(0.10, 0.85)))?;
         let border_brush = self.brush(palette.border)?;
         unsafe {
             self.dc_target.FillRoundedRectangle(&canvas_rr, &canvas_bg);
@@ -1461,7 +2759,7 @@ impl Renderer {
             radiusX: 12.0,
             radiusY: 12.0,
         };
-        let insp_bg = self.brush(palette.surface.with_alpha(0.95))?;
+        let insp_bg = self.brush(palette.surface.with_alpha(card_alpha))?;
         let gold_b = self.brush(palette.gold.with_alpha(0.75))?;
         unsafe {
             self.dc_target.FillRoundedRectangle(&insp_rr, &insp_bg);
@@ -1605,6 +2903,514 @@ impl Renderer {
             self.dc_target.DrawRoundedRectangle(&rr, &border_b, 1.0, None);
         }
         self.draw_text(label, &self.fmt_badge, rect, fg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_settings_view(
+        &self,
+        body: RectF,
+        palette: ThemePalette,
+        card_alpha: f32,
+        prefs: &UiPreferences,
+        active_slider: Option<SettingsSlider>,
+        scroll_y: f32,
+        hover: DrawerHoverTarget,
+    ) -> Result<(), String> {
+        let layout = compute_settings_view_layout(body, scroll_y);
+        let card_bg = self.brush(palette.surface.with_alpha(card_alpha))?;
+        let border_brush = self.brush(palette.border)?;
+
+        let back_hovered = hover == DrawerHoverTarget::SettingsBackButton;
+        self.draw_button(
+            layout.back_button,
+            "← 返回",
+            if back_hovered { palette.surface_hover } else { palette.surface.with_alpha(card_alpha) },
+            if back_hovered { palette.gold } else { palette.border },
+            palette.text,
+        )?;
+        self.draw_text("外观与交互设置", &self.fmt_card_title, layout.title_area, palette.text)?;
+
+        unsafe {
+            self.dc_target.PushAxisAlignedClip(
+                &layout.viewport.to_d2d(),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+
+        let draw_res = (|| -> Result<(), String> {
+            // 1. Window Opacity Slider Card
+            let op_rr = D2D1_ROUNDED_RECT {
+                rect: layout.opacity_card.to_d2d(),
+                radiusX: 12.0,
+                radiusY: 12.0,
+            };
+            unsafe {
+                self.dc_target.FillRoundedRectangle(&op_rr, &card_bg);
+                self.dc_target
+                    .DrawRoundedRectangle(&op_rr, &border_brush, 1.0, None);
+            }
+            let op_pct = format!("{}%", (prefs.window_opacity * 100.0).round() as i32);
+            self.draw_text(
+                "窗口透明度",
+                &self.fmt_card_title,
+                RectF::new(
+                    layout.opacity_card.left + 16.0,
+                    layout.opacity_card.top + 10.0,
+                    layout.opacity_card.right - 72.0,
+                    layout.opacity_card.top + 32.0,
+                ),
+                palette.text,
+            )?;
+            self.draw_text(
+                &op_pct,
+                &self.fmt_small_right,
+                RectF::new(
+                    layout.opacity_card.right - 72.0,
+                    layout.opacity_card.top + 12.0,
+                    layout.opacity_card.right - 16.0,
+                    layout.opacity_card.top + 32.0,
+                ),
+                palette.primary,
+            )?;
+
+            let op_ratio = opacity_to_ratio(prefs.window_opacity);
+            let op_active = active_slider == Some(SettingsSlider::Opacity)
+                || hover == DrawerHoverTarget::OpacitySlider;
+            self.draw_flat_slider(
+                layout.opacity_slider_track,
+                op_ratio,
+                palette.primary,
+                palette,
+                op_active,
+            )?;
+            self.draw_text(
+                "45% – 100% · 调整抽屉与预览分窗通透度，文字保持高对比清晰",
+                &self.fmt_small,
+                RectF::new(
+                    layout.opacity_card.left + 16.0,
+                    layout.opacity_card.bottom - 26.0,
+                    layout.opacity_card.right - 16.0,
+                    layout.opacity_card.bottom - 8.0,
+                ),
+                palette.text_subtle,
+            )?;
+
+            // 2. Backdrop Blur Slider Card
+            let blur_rr = D2D1_ROUNDED_RECT {
+                rect: layout.blur_card.to_d2d(),
+                radiusX: 12.0,
+                radiusY: 12.0,
+            };
+            unsafe {
+                self.dc_target.FillRoundedRectangle(&blur_rr, &card_bg);
+                self.dc_target
+                    .DrawRoundedRectangle(&blur_rr, &border_brush, 1.0, None);
+            }
+            let blur_pct = if prefs.backdrop_blur <= 0.01 {
+                "关闭".to_string()
+            } else {
+                format!("{}%", (prefs.backdrop_blur * 100.0).round() as i32)
+            };
+            self.draw_text(
+                "背景模糊度",
+                &self.fmt_card_title,
+                RectF::new(
+                    layout.blur_card.left + 16.0,
+                    layout.blur_card.top + 10.0,
+                    layout.blur_card.right - 72.0,
+                    layout.blur_card.top + 32.0,
+                ),
+                palette.text,
+            )?;
+            self.draw_text(
+                &blur_pct,
+                &self.fmt_small_right,
+                RectF::new(
+                    layout.blur_card.right - 72.0,
+                    layout.blur_card.top + 12.0,
+                    layout.blur_card.right - 16.0,
+                    layout.blur_card.top + 32.0,
+                ),
+                palette.jade,
+            )?;
+
+            let blur_active = active_slider == Some(SettingsSlider::Blur)
+                || hover == DrawerHoverTarget::BlurSlider;
+            self.draw_flat_slider(
+                layout.blur_slider_track,
+                prefs.backdrop_blur,
+                palette.jade,
+                palette,
+                blur_active,
+            )?;
+            self.draw_text(
+                "0% 关闭 · 实时启用 Windows DWM 背景模糊，不支持时优雅降级",
+                &self.fmt_small,
+                RectF::new(
+                    layout.blur_card.left + 16.0,
+                    layout.blur_card.bottom - 26.0,
+                    layout.blur_card.right - 16.0,
+                    layout.blur_card.bottom - 8.0,
+                ),
+                palette.text_subtle,
+            )?;
+
+            // 3. Interaction & README Preview Card
+            let inter_rr = D2D1_ROUNDED_RECT {
+                rect: layout.interaction_card.to_d2d(),
+                radiusX: 12.0,
+                radiusY: 12.0,
+            };
+            unsafe {
+                self.dc_target.FillRoundedRectangle(&inter_rr, &card_bg);
+                self.dc_target
+                    .DrawRoundedRectangle(&inter_rr, &border_brush, 1.0, None);
+            }
+            self.draw_text(
+                "交互与 README 悬停预览",
+                &self.fmt_small,
+                RectF::new(
+                    layout.interaction_card.left + 14.0,
+                    layout.interaction_card.top + 10.0,
+                    layout.interaction_card.right - 14.0,
+                    layout.interaction_card.top + 28.0,
+                ),
+                palette.text_muted,
+            )?;
+
+            let ac_hov = hover == DrawerHoverTarget::SettingsAutoCollapse;
+            let ac_on = prefs.auto_collapse_on_outside_click;
+            self.draw_button(
+                layout.btn_auto_collapse,
+                if ac_on {
+                    "点击外部自动收起：开启"
+                } else {
+                    "点击外部自动收起：关闭"
+                },
+                if ac_on {
+                    palette.primary_soft
+                } else if ac_hov {
+                    palette.surface_hover
+                } else {
+                    palette.surface_2.with_alpha(card_alpha)
+                },
+                if ac_on {
+                    palette.primary
+                } else if ac_hov {
+                    palette.gold
+                } else {
+                    palette.border
+                },
+                if ac_on {
+                    palette.primary
+                } else {
+                    palette.text_muted
+                },
+            )?;
+
+            // README hover delay slider (0.5s – 8.0s)
+            let delay_sec = prefs.readme_preview_delay_ms as f32 / 1000.0;
+            self.draw_text(
+                "README 悬停延迟",
+                &self.fmt_small,
+                RectF::new(
+                    layout.interaction_card.left + 16.0,
+                    layout.interaction_card.top + 74.0,
+                    layout.interaction_card.right - 76.0,
+                    layout.interaction_card.top + 92.0,
+                ),
+                palette.text,
+            )?;
+            self.draw_text(
+                &format!("{delay_sec:.1}s"),
+                &self.fmt_small_right,
+                RectF::new(
+                    layout.interaction_card.right - 76.0,
+                    layout.interaction_card.top + 74.0,
+                    layout.interaction_card.right - 16.0,
+                    layout.interaction_card.top + 92.0,
+                ),
+                palette.gold_deep,
+            )?;
+            let delay_active = active_slider == Some(SettingsSlider::ReadmeDelay)
+                || hover == DrawerHoverTarget::ReadmeDelaySlider;
+            self.draw_flat_slider(
+                layout.readme_delay_slider_track,
+                readme_delay_ms_to_ratio(prefs.readme_preview_delay_ms),
+                palette.gold,
+                palette,
+                delay_active,
+            )?;
+            self.draw_text(
+                "0.5s – 8.0s · 列表卡片悬停触发侧边分窗，Ctrl+滚轮可滚动",
+                &self.fmt_small,
+                RectF::new(
+                    layout.interaction_card.left + 16.0,
+                    layout.interaction_card.top + 116.0,
+                    layout.interaction_card.right - 16.0,
+                    layout.interaction_card.top + 132.0,
+                ),
+                palette.text_subtle,
+            )?;
+
+            // README preview lines slider (10 – 200 行)
+            self.draw_text(
+                "README 预览行数",
+                &self.fmt_small,
+                RectF::new(
+                    layout.interaction_card.left + 16.0,
+                    layout.interaction_card.top + 138.0,
+                    layout.interaction_card.right - 76.0,
+                    layout.interaction_card.top + 156.0,
+                ),
+                palette.text,
+            )?;
+            self.draw_text(
+                &format!("{} 行", prefs.readme_preview_lines),
+                &self.fmt_small_right,
+                RectF::new(
+                    layout.interaction_card.right - 76.0,
+                    layout.interaction_card.top + 138.0,
+                    layout.interaction_card.right - 16.0,
+                    layout.interaction_card.top + 156.0,
+                ),
+                palette.primary,
+            )?;
+            let lines_active = active_slider == Some(SettingsSlider::ReadmeLines)
+                || hover == DrawerHoverTarget::ReadmeLinesSlider;
+            self.draw_flat_slider(
+                layout.readme_lines_slider_track,
+                readme_lines_to_ratio(prefs.readme_preview_lines),
+                palette.primary,
+                palette,
+                lines_active,
+            )?;
+            self.draw_text(
+                "10 – 200 行 · 超出时在分窗底部提示已截断",
+                &self.fmt_small,
+                RectF::new(
+                    layout.interaction_card.left + 16.0,
+                    layout.interaction_card.bottom - 24.0,
+                    layout.interaction_card.right - 16.0,
+                    layout.interaction_card.bottom - 8.0,
+                ),
+                palette.text_subtle,
+            )?;
+
+            // 4. Quick Theme & Motion Controls Card
+            let q_rr = D2D1_ROUNDED_RECT {
+                rect: layout.quick_card.to_d2d(),
+                radiusX: 12.0,
+                radiusY: 12.0,
+            };
+            unsafe {
+                self.dc_target.FillRoundedRectangle(&q_rr, &card_bg);
+                self.dc_target
+                    .DrawRoundedRectangle(&q_rr, &border_brush, 1.0, None);
+            }
+            self.draw_text(
+                "主题与动效偏好",
+                &self.fmt_small,
+                RectF::new(
+                    layout.quick_card.left + 14.0,
+                    layout.quick_card.top + 10.0,
+                    layout.quick_card.right - 14.0,
+                    layout.quick_card.top + 28.0,
+                ),
+                palette.text_muted,
+            )?;
+
+            let is_light = prefs.theme_mode == ThemeMode::Light;
+            let light_hov = hover == DrawerHoverTarget::SettingsThemeLight;
+            self.draw_button(
+                layout.btn_theme_light,
+                if is_light { "✓ 白草净善" } else { "白草净善" },
+                if is_light {
+                    palette.primary_soft
+                } else if light_hov {
+                    palette.surface_hover
+                } else {
+                    palette.surface_2.with_alpha(card_alpha)
+                },
+                if is_light {
+                    palette.primary
+                } else if light_hov {
+                    palette.gold
+                } else {
+                    palette.border
+                },
+                if is_light { palette.primary } else { palette.text },
+            )?;
+
+            let dark_hov = hover == DrawerHoverTarget::SettingsThemeDark;
+            self.draw_button(
+                layout.btn_theme_dark,
+                if !is_light { "✓ 幽林夜梦" } else { "幽林夜梦" },
+                if !is_light {
+                    palette.gold_soft
+                } else if dark_hov {
+                    palette.surface_hover
+                } else {
+                    palette.surface_2.with_alpha(card_alpha)
+                },
+                if !is_light {
+                    palette.gold
+                } else if dark_hov {
+                    palette.gold
+                } else {
+                    palette.border
+                },
+                if !is_light { palette.gold_deep } else { palette.text },
+            )?;
+
+            let rm_hov = hover == DrawerHoverTarget::SettingsReducedMotion;
+            self.draw_button(
+                layout.btn_reduced_motion,
+                if prefs.reduced_motion {
+                    "减弱动画：已开"
+                } else {
+                    "减弱动画：关闭"
+                },
+                if prefs.reduced_motion {
+                    palette.primary_soft
+                } else if rm_hov {
+                    palette.surface_hover
+                } else {
+                    palette.surface_2.with_alpha(card_alpha)
+                },
+                if prefs.reduced_motion {
+                    palette.primary
+                } else if rm_hov {
+                    palette.gold
+                } else {
+                    palette.border
+                },
+                if prefs.reduced_motion {
+                    palette.primary
+                } else {
+                    palette.text_muted
+                },
+            )?;
+
+            let reset_hov = hover == DrawerHoverTarget::SettingsResetDefaults;
+            self.draw_button(
+                layout.btn_reset_defaults,
+                "恢复默认设置",
+                if reset_hov {
+                    palette.gold_soft
+                } else {
+                    palette.surface_2.with_alpha(card_alpha)
+                },
+                if reset_hov { palette.gold } else { palette.border },
+                if reset_hov {
+                    palette.gold_deep
+                } else {
+                    palette.text_muted
+                },
+            )?;
+
+            Ok(())
+        })();
+
+        unsafe {
+            self.dc_target.PopAxisAlignedClip();
+        }
+        draw_res
+    }
+
+    fn draw_flat_slider(
+        &self,
+        track: RectF,
+        ratio: f32,
+        fill_color: Rgba,
+        palette: ThemePalette,
+        active: bool,
+    ) -> Result<(), String> {
+        let ratio = ratio.clamp(0.0, 1.0);
+        let r = track.height() * 0.5;
+        let track_rr = D2D1_ROUNDED_RECT {
+            rect: track.to_d2d(),
+            radiusX: r,
+            radiusY: r,
+        };
+
+        let fill_x = track.left + track.width() * ratio;
+        let fill_rect = RectF::new(track.left, track.top, fill_x.max(track.left + r), track.bottom);
+        let fill_rr = D2D1_ROUNDED_RECT {
+            rect: fill_rect.to_d2d(),
+            radiusX: r,
+            radiusY: r,
+        };
+
+        let track_b = self.brush(palette.surface_2)?;
+        let border_b = self.brush(palette.border)?;
+        let fill_b = self.brush(fill_color)?;
+        let thumb_bg = self.brush(palette.surface)?;
+        let ring_b = self.brush(if active { palette.primary } else { palette.gold })?;
+
+        let cy = (track.top + track.bottom) * 0.5;
+        let thumb_r = if active { 8.5 } else { 7.5 };
+        let thumb = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: fill_x, y: cy },
+            radiusX: thumb_r,
+            radiusY: thumb_r,
+        };
+        let inner_dot = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: fill_x, y: cy },
+            radiusX: 2.5,
+            radiusY: 2.5,
+        };
+
+        unsafe {
+            self.dc_target.FillRoundedRectangle(&track_rr, &track_b);
+            self.dc_target
+                .DrawRoundedRectangle(&track_rr, &border_b, 0.9, None);
+            if ratio > 0.005 {
+                self.dc_target.FillRoundedRectangle(&fill_rr, &fill_b);
+            }
+            self.dc_target.FillEllipse(&thumb, &thumb_bg);
+            self.dc_target.DrawEllipse(&thumb, &ring_b, 1.7, None);
+            self.dc_target.FillEllipse(&inner_dot, &fill_b);
+        }
+        Ok(())
+    }
+
+    fn draw_gear_icon(&self, rect: RectF, color: Rgba) -> Result<(), String> {
+        let cx = (rect.left + rect.right) * 0.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        let brush = self.brush(color)?;
+
+        unsafe {
+            let outer_ring = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: 4.4,
+                radiusY: 4.4,
+            };
+            self.dc_target.DrawEllipse(&outer_ring, &brush, 1.5, None);
+
+            let inner_dot = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: 1.5,
+                radiusY: 1.5,
+            };
+            self.dc_target.FillEllipse(&inner_dot, &brush);
+
+            for i in 0..8 {
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (s, c) = angle.sin_cos();
+                let p0 = D2D_POINT_2F {
+                    x: cx + c * 5.0,
+                    y: cy + s * 5.0,
+                };
+                let p1 = D2D_POINT_2F {
+                    x: cx + c * 6.9,
+                    y: cy + s * 6.9,
+                };
+                self.dc_target
+                    .DrawLine(p0, p1, &brush, 1.5, &self.round_stroke);
+            }
+        }
+        Ok(())
     }
 
     fn draw_background_motifs(
@@ -1833,8 +3639,8 @@ impl Renderer {
             palette.gold_soft
         };
         let theme_btn_label = match palette.mode {
-            seedline_core::ThemeMode::Light => "切夜梦",
-            seedline_core::ThemeMode::Dark => "切净善",
+            ThemeMode::Light => "白草净善",
+            ThemeMode::Dark => "幽林夜梦",
         };
         self.draw_button(
             regions.theme_button,
@@ -1843,6 +3649,30 @@ impl Renderer {
             palette.gold,
             palette.gold_deep,
         )?;
+
+        // Flat gear/settings toggle button
+        let in_settings = matches!(state.view, DrawerViewState::Settings { .. });
+        let settings_hov = state.hover == DrawerHoverTarget::SettingsButton;
+        let (set_bg, set_border, set_fg) = if in_settings {
+            (palette.primary_soft, palette.primary, palette.primary)
+        } else if settings_hov {
+            (palette.surface_hover, palette.gold, palette.gold_deep)
+        } else {
+            (palette.surface, palette.border, palette.text_muted)
+        };
+        let set_rr = D2D1_ROUNDED_RECT {
+            rect: regions.settings_button.to_d2d(),
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        let set_bg_b = self.brush(set_bg)?;
+        let set_border_b = self.brush(set_border)?;
+        unsafe {
+            self.dc_target.FillRoundedRectangle(&set_rr, &set_bg_b);
+            self.dc_target
+                .DrawRoundedRectangle(&set_rr, &set_border_b, 1.0, None);
+        }
+        self.draw_gear_icon(regions.settings_button, set_fg)?;
 
         let close_bg = if state.hover == DrawerHoverTarget::CollapseButton {
             palette.surface_hover
@@ -2267,9 +4097,29 @@ unsafe fn create_text_format(
     para_align: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
     wrapping: windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING,
 ) -> Result<IDWriteTextFormat, String> {
+    create_text_format_with_family(
+        factory,
+        w!("Microsoft YaHei UI"),
+        size,
+        weight,
+        text_align,
+        para_align,
+        wrapping,
+    )
+}
+
+unsafe fn create_text_format_with_family(
+    factory: &IDWriteFactory,
+    family: PCWSTR,
+    size: f32,
+    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+    text_align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+    para_align: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
+    wrapping: windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING,
+) -> Result<IDWriteTextFormat, String> {
     let fmt = factory
         .CreateTextFormat(
-            w!("Microsoft YaHei UI"),
+            family,
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,

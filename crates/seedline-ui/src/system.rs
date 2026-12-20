@@ -3,10 +3,17 @@ use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use seedline_core::{DockEdge, ThemeMode, UiPreferences};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, GlobalFree, HANDLE, HWND, POINT, RECT};
+use windows::core::{s, w, PCWSTR};
+use windows::Win32::Foundation::{
+    BOOL, ERROR_SUCCESS, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWMWCP_DEFAULT, DWMWCP_ROUND,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_WINDOW_CORNER_PREFERENCE,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DeleteObject,
     DIB_RGB_COLORS, GetDC, GetMonitorInfoW, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -16,6 +23,7 @@ use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
 };
@@ -32,16 +40,20 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetWindowRect, HICON, ICONINFO, MF_CHECKED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
-    SetForegroundWindow, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
+    AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, HHOOK, HICON, ICONINFO,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSLLHOOKSTRUCT, PostMessageW,
+    SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SetForegroundWindow, SetWindowsHookExW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, TrackPopupMenu, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_RBUTTONDOWN,
 };
 
 use crate::layout::PixelRect;
+use crate::theme::{Rgba, ThemePalette};
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 101;
+pub const WM_OUTSIDE_CLICK: u32 = WM_APP + 103;
 const TRAY_ICON_ID: u32 = 1;
 
 pub const CMD_TOGGLE_DRAWER: usize = 1001;
@@ -54,12 +66,72 @@ pub const CMD_DOCK_BOTTOM: usize = 1007;
 pub const CMD_TOGGLE_REDUCED_MOTION: usize = 1008;
 pub const CMD_TOGGLE_AUTOSTART: usize = 1009;
 pub const CMD_EXIT: usize = 1010;
+pub const CMD_OPEN_SETTINGS: usize = 1011;
 
 const RUN_REG_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("SeedLine");
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+static HOOK_TARGET_HWND: AtomicUsize = AtomicUsize::new(0);
+static HOOK_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_outside_click_suppressed(suppressed: bool) {
+    HOOK_SUPPRESSED.store(suppressed, Ordering::SeqCst);
+}
+
+/// Event-driven global low-level mouse hook installed ONLY while the drawer is expanded
+/// and `auto_collapse_on_outside_click` is enabled (unhooked immediately on collapse for 0% idle overhead).
+pub struct OutsideClickHook {
+    hook: HHOOK,
+}
+
+impl OutsideClickHook {
+    pub fn install(target_hwnd: HWND) -> Option<Self> {
+        HOOK_TARGET_HWND.store(target_hwnd.0 as usize, Ordering::SeqCst);
+        let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0) };
+        match hook {
+            Ok(h) if !h.is_invalid() => Some(Self { hook: h }),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for OutsideClickHook {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.hook);
+        }
+        HOOK_TARGET_HWND.store(0, Ordering::SeqCst);
+    }
+}
+
+unsafe extern "system" fn low_level_mouse_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 && !HOOK_SUPPRESSED.load(Ordering::Relaxed) {
+        let msg = wparam.0 as u32;
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN
+        ) {
+            let target = HOOK_TARGET_HWND.load(Ordering::Relaxed);
+            if target != 0 && lparam.0 != 0 {
+                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let _ = PostMessageW(
+                    HWND(target as *mut std::ffi::c_void),
+                    WM_OUTSIDE_CLICK,
+                    WPARAM(info.pt.x as isize as usize),
+                    LPARAM(info.pt.y as isize),
+                );
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
 }
 
 const CF_UNICODETEXT: u32 = 13;
@@ -137,6 +209,115 @@ pub fn detach_standalone_console() -> bool {
             FreeConsole().is_ok()
         } else {
             false
+        }
+    }
+}
+
+/// Encodes `ThemePalette::surface`, `window_opacity`, and `blur_amount` into `AABBGGRR` format
+/// for `SetWindowCompositionAttribute`'s `AccentPolicy::gradient_color`.
+pub fn encode_accent_gradient_color(
+    surface: Rgba,
+    window_opacity: f32,
+    blur_amount: f32,
+) -> u32 {
+    let op = UiPreferences::clamp_window_opacity(window_opacity);
+    let b = UiPreferences::clamp_backdrop_blur(blur_amount);
+    let a = ((op * b * 96.0).round() as u32).clamp(0, 255);
+    let r = ((surface.r * 255.0).round() as u32).clamp(0, 255);
+    let g = ((surface.g * 255.0).round() as u32).clamp(0, 255);
+    let bl = ((surface.b * 255.0).round() as u32).clamp(0, 255);
+    (a << 24) | (bl << 16) | (g << 8) | r
+}
+
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut std::ffi::c_void,
+    cb_data: usize,
+}
+
+const WCA_ACCENT_POLICY: u32 = 19;
+const ACCENT_DISABLED: u32 = 0;
+const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
+
+type SetWindowCompositionAttributeFn =
+    unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
+
+/// Applies (or disables) real Windows DWM backdrop blur behind `hwnd`.
+///
+/// Uses `ACCENT_ENABLE_BLURBEHIND` (`3`) rather than `ACCENT_ENABLE_ACRYLICBLURBEHIND` (`4`)
+/// because Acrylic injects an opaque luminosity layer on `UpdateLayeredWindow` (`WS_EX_LAYERED`)
+/// surfaces that overrides low `window_opacity` values. `ACCENT_ENABLE_BLURBEHIND` performs pure
+/// native DWM Gaussian blur while letting our Direct2D premultiplied per-pixel alpha control
+/// translucency cleanly from 45% to 100%, with graceful fallback to `DwmEnableBlurBehindWindow`.
+pub fn apply_window_backdrop_blur(
+    hwnd: HWND,
+    enabled: bool,
+    window_opacity: f32,
+    blur_amount: f32,
+    palette: ThemePalette,
+) {
+    let active = enabled && blur_amount > 0.01;
+    let _gradient_hint = encode_accent_gradient_color(palette.surface, window_opacity, blur_amount);
+    unsafe {
+        // Clip DWM backdrop to rounded corners on Windows 11 (harmlessly ignored on Windows 10)
+        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = if active {
+            DWMWCP_ROUND
+        } else {
+            DWMWCP_DEFAULT
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_pref as *const _ as *const std::ffi::c_void,
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+
+        let mut policy = if active {
+            AccentPolicy {
+                accent_state: ACCENT_ENABLE_BLURBEHIND,
+                accent_flags: 0,
+                gradient_color: 0,
+                animation_id: 0,
+            }
+        } else {
+            AccentPolicy {
+                accent_state: ACCENT_DISABLED,
+                accent_flags: 0,
+                gradient_color: 0,
+                animation_id: 0,
+            }
+        };
+
+        let mut wca_ok = false;
+        if let Ok(user32) = GetModuleHandleW(w!("user32.dll")) {
+            if let Some(proc_addr) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) {
+                let func: SetWindowCompositionAttributeFn = std::mem::transmute(proc_addr);
+                let mut data = WindowCompositionAttribData {
+                    attrib: WCA_ACCENT_POLICY,
+                    pv_data: &mut policy as *mut AccentPolicy as *mut std::ffi::c_void,
+                    cb_data: size_of::<AccentPolicy>(),
+                };
+                wca_ok = func(hwnd, &mut data).as_bool();
+            }
+        }
+
+        // Graceful fallback to DwmEnableBlurBehindWindow if WCA is unavailable or rejected
+        if !wca_ok {
+            let bb = DWM_BLURBEHIND {
+                dwFlags: DWM_BB_ENABLE,
+                fEnable: BOOL(if active { 1 } else { 0 }),
+                ..Default::default()
+            };
+            let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
         }
     }
 }
@@ -384,6 +565,7 @@ impl TrayIcon {
                 dock_submenu.0 as usize,
                 w!("停靠边缘"),
             );
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, w!("外观设置..."));
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
@@ -551,7 +733,8 @@ fn create_four_leaf_tray_icon() -> Result<HICON, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::should_detach_console;
+    use super::{encode_accent_gradient_color, should_detach_console};
+    use crate::theme::ThemePalette;
 
     #[test]
     fn detach_console_only_for_standalone_single_process_console() {
@@ -559,5 +742,21 @@ mod tests {
         assert!(should_detach_console(1));
         assert!(!should_detach_console(2));
         assert!(!should_detach_console(5));
+    }
+
+    #[test]
+    fn accent_gradient_color_encodes_aabbggrr_with_monotonic_alpha() {
+        let low = encode_accent_gradient_color(ThemePalette::LIGHT.surface, 0.45, 0.42);
+        let high_op = encode_accent_gradient_color(ThemePalette::LIGHT.surface, 1.0, 0.42);
+        let high_blur = encode_accent_gradient_color(ThemePalette::LIGHT.surface, 1.0, 1.0);
+        let low_a = (low >> 24) & 0xFF;
+        let high_op_a = (high_op >> 24) & 0xFF;
+        let high_blur_a = (high_blur >> 24) & 0xFF;
+        assert!(high_op_a > low_a);
+        assert!(high_blur_a > high_op_a);
+        // Low byte is Red channel of #FCFDF8 (0xFC)
+        assert_eq!(low & 0xFF, 0xFC);
+        assert_eq!((low >> 8) & 0xFF, 0xFD);
+        assert_eq!((low >> 16) & 0xFF, 0xF8);
     }
 }

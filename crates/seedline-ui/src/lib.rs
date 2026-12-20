@@ -1,5 +1,6 @@
 pub mod anim;
 pub mod layout;
+pub mod markdown;
 pub mod model;
 pub mod theme;
 

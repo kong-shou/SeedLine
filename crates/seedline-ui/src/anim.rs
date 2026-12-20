@@ -27,6 +27,9 @@ pub const DAG_CASCADE_TOTAL_SECS: f32 = 0.350;
 pub const DAG_EDGE_DRAW_SECS: f32 = 0.240;
 pub const DAG_NODE_POP_SECS: f32 = 0.110;
 
+pub const README_PREVIEW_IN_SECS: f32 = 0.160;
+pub const README_PREVIEW_OUT_SECS: f32 = 0.120;
+
 pub const FRAME_INTERVAL_MS: u32 = 16; // ~60fps on-demand timer
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,12 +305,22 @@ impl DagGrowthAnim {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadmePreviewAnimPhase {
+    Hidden,
+    Showing,
+    Shown,
+    Hiding,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TickEvents {
     pub needs_redraw: bool,
     pub collapse_finished: bool,
     pub toast_expired: bool,
     pub snap_rect_updated: Option<PixelRect>,
+    pub readme_needs_redraw: bool,
+    pub readme_hide_finished: bool,
 }
 
 /// Centralized, on-demand 60fps motion controller implementing all DESIGN.md section 4 specs.
@@ -330,6 +343,7 @@ pub struct MotionEngine {
     pub sigil_spin_elapsed: f32,
     pub sigil_spin_active: bool,
     pub filter_pos: ScalarTween,
+    pub status_pos: ScalarTween,
     pub view_pos: ScalarTween,
     // 4. Cards & Transitions & Copy Toast
     pub hovered_card_idx: Option<usize>,
@@ -343,6 +357,10 @@ pub struct MotionEngine {
     pub toast_active: bool,
     // 5. SeedLine DAG Growth
     pub dag_growth: DagGrowthAnim,
+    // 6. README Preview Side Popover
+    pub readme_phase: ReadmePreviewAnimPhase,
+    pub readme_elapsed: f32,
+    pub readme_progress: f32,
 }
 
 impl MotionEngine {
@@ -365,6 +383,7 @@ impl MotionEngine {
             sigil_spin_elapsed: 0.0,
             sigil_spin_active: false,
             filter_pos: ScalarTween::new(0.0),
+            status_pos: ScalarTween::new(0.0),
             view_pos: ScalarTween::new(0.0),
             hovered_card_idx: None,
             card_hover_t: ScalarTween::new(0.0),
@@ -376,6 +395,9 @@ impl MotionEngine {
             toast_elapsed: 0.0,
             toast_active: false,
             dag_growth: DagGrowthAnim::idle(),
+            readme_phase: ReadmePreviewAnimPhase::Hidden,
+            readme_elapsed: 0.0,
+            readme_progress: 0.0,
         }
     }
 
@@ -406,12 +428,24 @@ impl MotionEngine {
         self.sigil_hover_deg.set_immediate(self.sigil_hover_deg.target_val);
         self.sigil_spin_active = false;
         self.filter_pos.set_immediate(self.filter_pos.target_val);
+        self.status_pos.set_immediate(self.status_pos.target_val);
         self.view_pos.set_immediate(self.view_pos.target_val);
         self.card_hover_t.set_immediate(self.card_hover_t.target_val);
         self.card_press_t.set_immediate(0.0);
         self.pressed_card_idx = None;
         self.page_transition.set_immediate(1.0);
         self.dag_growth.active = false;
+        match self.readme_phase {
+            ReadmePreviewAnimPhase::Showing => {
+                self.readme_phase = ReadmePreviewAnimPhase::Shown;
+                self.readme_progress = 1.0;
+            }
+            ReadmePreviewAnimPhase::Hiding => {
+                self.readme_phase = ReadmePreviewAnimPhase::Hidden;
+                self.readme_progress = 0.0;
+            }
+            _ => {}
+        }
     }
 
     pub fn has_active(&self) -> bool {
@@ -422,9 +456,14 @@ impl MotionEngine {
                 self.drawer_phase,
                 DrawerAnimPhase::Expanding | DrawerAnimPhase::Collapsing
             )
+            || matches!(
+                self.readme_phase,
+                ReadmePreviewAnimPhase::Showing | ReadmePreviewAnimPhase::Hiding
+            )
             || self.sigil_hover_deg.is_active()
             || self.sigil_spin_active
             || self.filter_pos.is_active()
+            || self.status_pos.is_active()
             || self.view_pos.is_active()
             || self.card_hover_t.is_active()
             || self.card_press_t.is_active()
@@ -432,6 +471,48 @@ impl MotionEngine {
             || self.copy_check_remaining > 0.0
             || self.toast_active
             || self.dag_growth.active
+    }
+
+    pub fn start_readme_show(&mut self) {
+        if self.reduced_motion {
+            self.readme_phase = ReadmePreviewAnimPhase::Shown;
+            self.readme_progress = 1.0;
+            self.readme_elapsed = README_PREVIEW_IN_SECS;
+            return;
+        }
+        self.readme_phase = ReadmePreviewAnimPhase::Showing;
+        self.readme_elapsed = 0.0;
+        self.readme_progress = 0.0;
+    }
+
+    /// Starts hiding the README preview popover. Returns `true` if hidden immediately.
+    pub fn start_readme_hide(&mut self) -> bool {
+        if self.reduced_motion || self.readme_phase == ReadmePreviewAnimPhase::Hidden {
+            self.readme_phase = ReadmePreviewAnimPhase::Hidden;
+            self.readme_progress = 0.0;
+            self.readme_elapsed = 0.0;
+            return true;
+        }
+        if self.readme_phase == ReadmePreviewAnimPhase::Hiding {
+            return false;
+        }
+        self.readme_phase = ReadmePreviewAnimPhase::Hiding;
+        self.readme_elapsed = 0.0;
+        false
+    }
+
+    pub fn snap_readme_hidden(&mut self) {
+        self.readme_phase = ReadmePreviewAnimPhase::Hidden;
+        self.readme_elapsed = 0.0;
+        self.readme_progress = 0.0;
+    }
+
+    pub fn readme_alpha(&self) -> f32 {
+        self.readme_progress.clamp(0.0, 1.0)
+    }
+
+    pub fn readme_slide_dips(&self) -> f32 {
+        (1.0 - self.readme_progress.clamp(0.0, 1.0)) * 10.0
     }
 
     pub fn set_pill_hovered(&mut self, hovered: bool) {
@@ -519,6 +600,19 @@ impl MotionEngine {
             Easing::EaseOut,
             self.reduced_motion,
         );
+    }
+
+    pub fn set_status_index(&mut self, index: usize) {
+        self.status_pos.animate_to(
+            index as f32,
+            SEGMENT_SLIDE_SECS,
+            Easing::EaseOut,
+            self.reduced_motion,
+        );
+    }
+
+    pub fn set_status_index_immediate(&mut self, index: usize) {
+        self.status_pos.set_immediate(index as f32);
     }
 
     pub fn set_view_index(&mut self, index: usize) {
@@ -753,6 +847,9 @@ impl MotionEngine {
         if self.filter_pos.tick(dt) {
             events.needs_redraw = true;
         }
+        if self.status_pos.tick(dt) {
+            events.needs_redraw = true;
+        }
         if self.view_pos.tick(dt) {
             events.needs_redraw = true;
         }
@@ -793,6 +890,31 @@ impl MotionEngine {
 
         if self.dag_growth.tick(dt) {
             events.needs_redraw = true;
+        }
+
+        match self.readme_phase {
+            ReadmePreviewAnimPhase::Showing => {
+                self.readme_elapsed += dt;
+                let raw = (self.readme_elapsed / README_PREVIEW_IN_SECS).clamp(0.0, 1.0);
+                self.readme_progress = apply_easing(Easing::EaseOut, raw);
+                if raw >= 1.0 {
+                    self.readme_phase = ReadmePreviewAnimPhase::Shown;
+                    self.readme_progress = 1.0;
+                }
+                events.readme_needs_redraw = true;
+            }
+            ReadmePreviewAnimPhase::Hiding => {
+                self.readme_elapsed += dt;
+                let raw = (self.readme_elapsed / README_PREVIEW_OUT_SECS).clamp(0.0, 1.0);
+                self.readme_progress = 1.0 - apply_easing(Easing::EaseIn, raw);
+                if raw >= 1.0 {
+                    self.readme_phase = ReadmePreviewAnimPhase::Hidden;
+                    self.readme_progress = 0.0;
+                    events.readme_hide_finished = true;
+                }
+                events.readme_needs_redraw = true;
+            }
+            _ => {}
         }
 
         events

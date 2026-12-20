@@ -369,6 +369,17 @@ fn registry_preferences_roundtrip() {
     let default_prefs = svc.get_preferences().unwrap();
     assert_eq!(default_prefs.dock_edge, DockEdge::Right);
     assert_eq!(default_prefs.theme_mode, ThemeMode::Light);
+    assert!((default_prefs.window_opacity - crate::models::DEFAULT_WINDOW_OPACITY).abs() < 1e-6);
+    assert!((default_prefs.backdrop_blur - crate::models::DEFAULT_BACKDROP_BLUR).abs() < 1e-6);
+    assert!(default_prefs.auto_collapse_on_outside_click);
+    assert_eq!(
+        default_prefs.readme_preview_delay_ms,
+        crate::models::DEFAULT_README_PREVIEW_DELAY_MS
+    );
+    assert_eq!(
+        default_prefs.readme_preview_lines,
+        crate::models::DEFAULT_README_PREVIEW_LINES
+    );
 
     let custom = UiPreferences {
         dock_edge: DockEdge::Left,
@@ -376,9 +387,76 @@ fn registry_preferences_roundtrip() {
         theme_mode: ThemeMode::Dark,
         reduced_motion: true,
         autostart: true,
+        window_opacity: 0.78,
+        backdrop_blur: 0.65,
+        auto_collapse_on_outside_click: false,
+        readme_preview_delay_ms: 1500,
+        readme_preview_lines: 80,
     };
     svc.set_preferences(custom.clone()).unwrap();
     assert_eq!(svc.get_preferences().unwrap(), custom);
+
+    // Out-of-range values are clamped cleanly on save
+    let clamped = svc
+        .set_preferences(UiPreferences {
+            window_opacity: 0.10,
+            backdrop_blur: 2.50,
+            readme_preview_delay_ms: 100,
+            readme_preview_lines: 999,
+            ..custom
+        })
+        .unwrap();
+    assert_eq!(clamped.window_opacity, crate::models::MIN_WINDOW_OPACITY);
+    assert_eq!(clamped.backdrop_blur, crate::models::MAX_BACKDROP_BLUR);
+    assert_eq!(
+        clamped.readme_preview_delay_ms,
+        crate::models::MIN_README_PREVIEW_DELAY_MS
+    );
+    assert_eq!(
+        clamped.readme_preview_lines,
+        crate::models::MAX_README_PREVIEW_LINES
+    );
+}
+
+#[test]
+fn registry_preferences_backward_compatible_without_opacity_or_blur_fields() {
+    let tmp = TempDir::new().unwrap();
+    let reg_path = tmp.path().join("legacy_registry.json");
+    fs::write(
+        &reg_path,
+        r#"{
+            "version": 1,
+            "preferences": {
+                "dock_edge": "left",
+                "vertical_position": 0.4,
+                "theme_mode": "dark",
+                "reduced_motion": true,
+                "autostart": false
+            },
+            "projects": []
+        }"#,
+    )
+    .unwrap();
+
+    let svc = SeedLineService::new(RegistryStore::new(reg_path));
+    let prefs = svc.get_preferences().unwrap();
+    assert_eq!(prefs.dock_edge, DockEdge::Left);
+    assert_eq!(prefs.theme_mode, ThemeMode::Dark);
+    assert!(prefs.reduced_motion);
+    assert!((prefs.window_opacity - crate::models::DEFAULT_WINDOW_OPACITY).abs() < 1e-6);
+    assert!((prefs.backdrop_blur - crate::models::DEFAULT_BACKDROP_BLUR).abs() < 1e-6);
+    assert_eq!(
+        prefs.auto_collapse_on_outside_click,
+        crate::models::DEFAULT_AUTO_COLLAPSE_ON_OUTSIDE_CLICK
+    );
+    assert_eq!(
+        prefs.readme_preview_delay_ms,
+        crate::models::DEFAULT_README_PREVIEW_DELAY_MS
+    );
+    assert_eq!(
+        prefs.readme_preview_lines,
+        crate::models::DEFAULT_README_PREVIEW_LINES
+    );
 }
 
 #[test]

@@ -21,6 +21,14 @@ pub const PROJECT_CARD_GAP: f32 = 10.0;
 pub const EVENT_CARD_HEIGHT: f32 = 82.0;
 pub const EVENT_CARD_GAP: f32 = 8.0;
 
+pub const README_CARD_WIDTH: f32 = 348.0;
+pub const README_CARD_HEIGHT: f32 = 432.0;
+pub const README_CONNECTOR_GAP: f32 = 28.0;
+pub const README_CONNECTOR_OVERLAP: f32 = 6.0;
+pub const README_HEADER_HEIGHT: f32 = 44.0;
+pub const README_FOOTER_HEIGHT: f32 = 28.0;
+pub const README_RADIUS: f32 = 14.0;
+
 pub const SNAP_THRESHOLD_DIPS: f32 = 16.0;
 pub const SNAP_PREVIEW_THICKNESS_DIPS: f32 = 12.0;
 
@@ -115,6 +123,7 @@ pub struct DrawerRegions {
     pub footer: RectF,
     pub sigil_frame: RectF,
     pub theme_button: RectF,
+    pub settings_button: RectF,
     pub collapse_button: RectF,
 }
 
@@ -400,7 +409,10 @@ pub struct DetailViewLayout {
     pub sub_header: RectF,
     pub back_button: RectF,
     pub title_area: RectF,
+    pub status_bar: RectF,
+    pub status_tabs: [RectF; 3],
     pub meta_card: RectF,
+    pub github_link: RectF,
     pub btn_copy_prompt: RectF,
     pub btn_open_folder: RectF,
     pub btn_open_github: RectF,
@@ -409,6 +421,47 @@ pub struct DetailViewLayout {
     pub timeline_viewport: RectF,
     pub dag_canvas: RectF,
     pub dag_inspector: RectF,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadmePreviewSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReadmePreviewPlacement {
+    pub side: ReadmePreviewSide,
+    pub card_rect: PixelRect,
+    pub connector_rect: PixelRect,
+    pub card_anchor_y_dips: f32,
+    pub drawer_anchor_y_dips: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SettingsViewLayout {
+    pub sub_header: RectF,
+    pub back_button: RectF,
+    pub title_area: RectF,
+    pub viewport: RectF,
+    pub content_height: f32,
+    pub opacity_card: RectF,
+    pub opacity_slider_track: RectF,
+    pub opacity_slider_hit: RectF,
+    pub blur_card: RectF,
+    pub blur_slider_track: RectF,
+    pub blur_slider_hit: RectF,
+    pub interaction_card: RectF,
+    pub btn_auto_collapse: RectF,
+    pub readme_delay_slider_track: RectF,
+    pub readme_delay_slider_hit: RectF,
+    pub readme_lines_slider_track: RectF,
+    pub readme_lines_slider_hit: RectF,
+    pub quick_card: RectF,
+    pub btn_theme_light: RectF,
+    pub btn_theme_dark: RectF,
+    pub btn_reduced_motion: RectF,
+    pub btn_reset_defaults: RectF,
 }
 
 pub fn compute_list_view_layout(body: RectF) -> ListViewLayout {
@@ -477,7 +530,7 @@ pub fn compute_detail_view_layout(body: RectF) -> DetailViewLayout {
         body.left + pad_x,
         body.top + 10.0,
         body.right - pad_x,
-        (body.top + 38.0).min(body.bottom),
+        (body.top + 36.0).min(body.bottom),
     );
     let back_button = RectF::from_xywh(sub_header.left, sub_header.top, 64.0, sub_header.height());
     let title_area = RectF::new(
@@ -487,16 +540,50 @@ pub fn compute_detail_view_layout(body: RectF) -> DetailViewLayout {
         sub_header.bottom,
     );
 
-    let meta_card = RectF::new(
+    // Compact status segmented control (维护中 / 已暂停 / 已归档)
+    let status_bar = RectF::new(
         body.left + pad_x,
         (sub_header.bottom + 8.0).min(body.bottom),
         body.right - pad_x,
-        (sub_header.bottom + 128.0).min(body.bottom),
+        (sub_header.bottom + 36.0).min(body.bottom),
+    );
+    let st_pad = 3.0;
+    let st_w = ((status_bar.width() - st_pad * 2.0) / 3.0).max(1.0);
+    let st_top = status_bar.top + st_pad;
+    let st_bot = (status_bar.bottom - st_pad).max(st_top + 1.0);
+    let status_tabs = [
+        RectF::new(status_bar.left + st_pad, st_top, status_bar.left + st_pad + st_w, st_bot),
+        RectF::new(
+            status_bar.left + st_pad + st_w,
+            st_top,
+            status_bar.left + st_pad + st_w * 2.0,
+            st_bot,
+        ),
+        RectF::new(
+            status_bar.left + st_pad + st_w * 2.0,
+            st_top,
+            status_bar.right - st_pad,
+            st_bot,
+        ),
+    ];
+
+    let meta_card = RectF::new(
+        body.left + pad_x,
+        (status_bar.bottom + 8.0).min(body.bottom),
+        body.right - pad_x,
+        (status_bar.bottom + 126.0).min(body.bottom),
+    );
+
+    let github_link = RectF::new(
+        meta_card.left + 10.0,
+        meta_card.top + 25.0,
+        meta_card.right - 10.0,
+        (meta_card.top + 43.0).min(meta_card.bottom),
     );
 
     let btn_gap = 6.0;
     let btn_h = 26.0;
-    let btn_y = (meta_card.bottom - 10.0 - btn_h).max(meta_card.top + 10.0);
+    let btn_y = (meta_card.bottom - 9.0 - btn_h).max(meta_card.top + 10.0);
     let inner_left = meta_card.left + 10.0;
     let inner_w = (meta_card.width() - 20.0).max(30.0);
     let copy_w = ((inner_w - btn_gap * 2.0) * 0.44).round();
@@ -509,9 +596,9 @@ pub fn compute_detail_view_layout(body: RectF) -> DetailViewLayout {
 
     let view_switcher = RectF::new(
         body.left + pad_x,
-        (meta_card.bottom + 10.0).min(body.bottom),
+        (meta_card.bottom + 8.0).min(body.bottom),
         body.right - pad_x,
-        (meta_card.bottom + 40.0).min(body.bottom),
+        (meta_card.bottom + 38.0).min(body.bottom),
     );
 
     let sw_pad = 3.0;
@@ -533,12 +620,12 @@ pub fn compute_detail_view_layout(body: RectF) -> DetailViewLayout {
 
     let timeline_viewport = RectF::new(
         body.left + pad_x,
-        (view_switcher.bottom + 10.0).min(body.bottom),
+        (view_switcher.bottom + 8.0).min(body.bottom),
         body.right - pad_x,
-        (body.bottom - 10.0).max(view_switcher.bottom + 10.0),
+        (body.bottom - 10.0).max(view_switcher.bottom + 8.0),
     );
 
-    let inspector_h = 114.0_f32.min((timeline_viewport.height() * 0.40).max(64.0));
+    let inspector_h = 108.0_f32.min((timeline_viewport.height() * 0.40).max(64.0));
     let dag_gap = 8.0;
     let dag_canvas = RectF::new(
         timeline_viewport.left,
@@ -557,7 +644,10 @@ pub fn compute_detail_view_layout(body: RectF) -> DetailViewLayout {
         sub_header,
         back_button,
         title_area,
+        status_bar,
+        status_tabs,
         meta_card,
+        github_link,
         btn_copy_prompt,
         btn_open_folder,
         btn_open_github,
@@ -569,9 +659,262 @@ pub fn compute_detail_view_layout(body: RectF) -> DetailViewLayout {
     }
 }
 
+pub fn compute_settings_view_layout(body: RectF, scroll_y: f32) -> SettingsViewLayout {
+    let pad_x = 14.0;
+    let sub_header = RectF::new(
+        body.left + pad_x,
+        body.top + 10.0,
+        body.right - pad_x,
+        (body.top + 38.0).min(body.bottom),
+    );
+    let back_button = RectF::from_xywh(sub_header.left, sub_header.top, 64.0, sub_header.height());
+    let title_area = RectF::new(
+        (back_button.right + 10.0).min(sub_header.right),
+        sub_header.top,
+        sub_header.right,
+        sub_header.bottom,
+    );
+
+    let viewport = RectF::new(
+        body.left + pad_x,
+        (sub_header.bottom + 10.0).min(body.bottom),
+        body.right - pad_x,
+        (body.bottom - 10.0).max(sub_header.bottom + 10.0),
+    );
+
+    let y0 = viewport.top - scroll_y;
+    let gap = 10.0;
+
+    let card_h = 98.0;
+    let opacity_card = RectF::new(viewport.left, y0, viewport.right, y0 + card_h);
+    let opacity_slider_track = RectF::new(
+        opacity_card.left + 16.0,
+        opacity_card.top + 48.0,
+        opacity_card.right - 16.0,
+        opacity_card.top + 54.0,
+    );
+    let opacity_slider_hit = RectF::new(
+        opacity_slider_track.left - 8.0,
+        opacity_slider_track.top - 12.0,
+        opacity_slider_track.right + 8.0,
+        opacity_slider_track.bottom + 12.0,
+    );
+
+    let blur_top = opacity_card.bottom + gap;
+    let blur_card = RectF::new(viewport.left, blur_top, viewport.right, blur_top + card_h);
+    let blur_slider_track = RectF::new(
+        blur_card.left + 16.0,
+        blur_card.top + 48.0,
+        blur_card.right - 16.0,
+        blur_card.top + 54.0,
+    );
+    let blur_slider_hit = RectF::new(
+        blur_slider_track.left - 8.0,
+        blur_slider_track.top - 12.0,
+        blur_slider_track.right + 8.0,
+        blur_slider_track.bottom + 12.0,
+    );
+
+    // Interaction & README Preview card (outside-click toggle + delay slider + lines slider)
+    let inter_top = blur_card.bottom + gap;
+    let inter_h = 210.0;
+    let interaction_card = RectF::new(viewport.left, inter_top, viewport.right, inter_top + inter_h);
+    let btn_auto_collapse = RectF::new(
+        interaction_card.left + 14.0,
+        interaction_card.top + 34.0,
+        interaction_card.right - 14.0,
+        interaction_card.top + 64.0,
+    );
+    let readme_delay_slider_track = RectF::new(
+        interaction_card.left + 16.0,
+        interaction_card.top + 104.0,
+        interaction_card.right - 16.0,
+        interaction_card.top + 110.0,
+    );
+    let readme_delay_slider_hit = RectF::new(
+        readme_delay_slider_track.left - 8.0,
+        readme_delay_slider_track.top - 12.0,
+        readme_delay_slider_track.right + 8.0,
+        readme_delay_slider_track.bottom + 12.0,
+    );
+    let readme_lines_slider_track = RectF::new(
+        interaction_card.left + 16.0,
+        interaction_card.top + 166.0,
+        interaction_card.right - 16.0,
+        interaction_card.top + 172.0,
+    );
+    let readme_lines_slider_hit = RectF::new(
+        readme_lines_slider_track.left - 8.0,
+        readme_lines_slider_track.top - 12.0,
+        readme_lines_slider_track.right + 8.0,
+        readme_lines_slider_track.bottom + 12.0,
+    );
+
+    let quick_top = interaction_card.bottom + gap;
+    let quick_h = 114.0;
+    let quick_card = RectF::new(viewport.left, quick_top, viewport.right, quick_top + quick_h);
+    let q_left = quick_card.left + 14.0;
+    let q_w = (quick_card.width() - 28.0).max(40.0);
+    let q_gap = 8.0;
+    let half_w = ((q_w - q_gap) * 0.5).max(20.0);
+
+    let btn_theme_light = RectF::from_xywh(q_left, quick_card.top + 36.0, half_w, 28.0);
+    let btn_theme_dark = RectF::from_xywh(btn_theme_light.right + q_gap, quick_card.top + 36.0, half_w, 28.0);
+    let btn_reduced_motion = RectF::from_xywh(q_left, quick_card.top + 74.0, half_w, 28.0);
+    let btn_reset_defaults = RectF::from_xywh(btn_reduced_motion.right + q_gap, quick_card.top + 74.0, half_w, 28.0);
+
+    let content_height = (quick_card.bottom - y0).max(0.0);
+
+    SettingsViewLayout {
+        sub_header,
+        back_button,
+        title_area,
+        viewport,
+        content_height,
+        opacity_card,
+        opacity_slider_track,
+        opacity_slider_hit,
+        blur_card,
+        blur_slider_track,
+        blur_slider_hit,
+        interaction_card,
+        btn_auto_collapse,
+        readme_delay_slider_track,
+        readme_delay_slider_hit,
+        readme_lines_slider_track,
+        readme_lines_slider_hit,
+        quick_card,
+        btn_theme_light,
+        btn_theme_dark,
+        btn_reduced_motion,
+        btn_reset_defaults,
+    }
+}
+
+/// Computes placement for the hover `README.md` side preview popover and its Bezier connector.
+/// Defaults to the left side of the drawer, automatically flipping to the right side when the
+/// drawer is docked to the left monitor edge or when the left side lacks room.
+pub fn compute_readme_preview_placement(
+    work_area: PixelRect,
+    drawer_rect: PixelRect,
+    dock_edge: DockEdge,
+    anchor_y_screen: i32,
+    dpi_scale: f32,
+) -> ReadmePreviewPlacement {
+    let scale = dpi_scale.max(0.5);
+    let margin = (8.0 * scale).round() as i32;
+    let gap = (README_CONNECTOR_GAP * scale).round() as i32;
+    let overlap = (README_CONNECTOR_OVERLAP * scale).round() as i32;
+
+    let max_card_w = (work_area.width() - margin * 2).max(200);
+    let max_card_h = (work_area.height() - margin * 2).max(200);
+    let card_w = ((README_CARD_WIDTH * scale).round() as i32).min(max_card_w);
+    let card_h = ((README_CARD_HEIGHT * scale).round() as i32).min(max_card_h);
+
+    let left_space = drawer_rect.left - work_area.left - margin;
+    let right_space = work_area.right - drawer_rect.right - margin;
+
+    let side = if dock_edge == DockEdge::Left {
+        if right_space >= card_w + gap || right_space >= left_space {
+            ReadmePreviewSide::Right
+        } else {
+            ReadmePreviewSide::Left
+        }
+    } else if left_space >= card_w + gap || left_space >= right_space {
+        ReadmePreviewSide::Left
+    } else {
+        ReadmePreviewSide::Right
+    };
+
+    let card_left = match side {
+        ReadmePreviewSide::Left => {
+            let max_left = (work_area.right - margin - card_w).max(work_area.left + margin);
+            (drawer_rect.left - gap - card_w).clamp(work_area.left + margin, max_left)
+        }
+        ReadmePreviewSide::Right => {
+            let max_left = (work_area.right - margin - card_w).max(work_area.left + margin);
+            (drawer_rect.right + gap).clamp(work_area.left + margin, max_left)
+        }
+    };
+
+    let max_top = (work_area.bottom - margin - card_h).max(work_area.top + margin);
+    let card_top = (anchor_y_screen - card_h / 2).clamp(work_area.top + margin, max_top);
+    let card_rect = PixelRect::new(card_left, card_top, card_left + card_w, card_top + card_h);
+
+    let pad_anchor = (32.0 * scale).round() as i32;
+    let card_anchor_y = anchor_y_screen.clamp(
+        card_rect.top + pad_anchor,
+        (card_rect.bottom - pad_anchor).max(card_rect.top + pad_anchor),
+    );
+    let drawer_anchor_y = anchor_y_screen.clamp(drawer_rect.top + 8, (drawer_rect.bottom - 8).max(drawer_rect.top + 8));
+
+    let pad_v = (16.0 * scale).round() as i32;
+    let conn_top = card_anchor_y.min(drawer_anchor_y) - pad_v;
+    let conn_bottom = (card_anchor_y.max(drawer_anchor_y) + pad_v).max(conn_top + 16);
+
+    let (conn_left, conn_right) = match side {
+        ReadmePreviewSide::Left => {
+            let l = card_rect.right - overlap;
+            let r = (drawer_rect.left + overlap).max(l + 12);
+            (l, r)
+        }
+        ReadmePreviewSide::Right => {
+            let l = drawer_rect.right - overlap;
+            let r = (card_rect.left + overlap).max(l + 12);
+            (l, r)
+        }
+    };
+
+    let connector_rect = PixelRect::new(conn_left, conn_top, conn_right, conn_bottom);
+    let card_anchor_y_dips = (card_anchor_y - conn_top) as f32 / scale;
+    let drawer_anchor_y_dips = (drawer_anchor_y - conn_top) as f32 / scale;
+
+    ReadmePreviewPlacement {
+        side,
+        card_rect,
+        connector_rect,
+        card_anchor_y_dips,
+        drawer_anchor_y_dips,
+    }
+}
+
+/// Returns `true` when screen coordinates `(x, y)` fall outside `main_rect` and optional `popup_rect`.
+pub fn is_point_outside_windows(
+    x: i32,
+    y: i32,
+    main_rect: PixelRect,
+    popup_rect: Option<PixelRect>,
+) -> bool {
+    let in_rect = |r: PixelRect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    if in_rect(main_rect) {
+        return false;
+    }
+    if let Some(p) = popup_rect {
+        if in_rect(p) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn compute_event_card_rect(viewport: RectF, index: usize, scroll_y: f32) -> RectF {
     let y = viewport.top + (index as f32) * (EVENT_CARD_HEIGHT + EVENT_CARD_GAP) - scroll_y;
     RectF::new(viewport.left, y, viewport.right, y + EVENT_CARD_HEIGHT)
+}
+
+/// Computes the exact underline rect and padded pointer hit rect for an inline text link
+/// clamped within `line_rect`.
+pub fn compute_text_link_rects(
+    line_rect: RectF,
+    measured_text_width: f32,
+    hit_pad_x: f32,
+) -> (RectF, RectF) {
+    let w = measured_text_width.max(0.0);
+    let text_right = (line_rect.left + w).min(line_rect.right);
+    let hit_right = (text_right + hit_pad_x.max(0.0)).min(line_rect.right);
+    let underline_rect = RectF::new(line_rect.left, line_rect.top, text_right, line_rect.bottom);
+    let hit_rect = RectF::new(line_rect.left, line_rect.top, hit_right, line_rect.bottom);
+    (underline_rect, hit_rect)
 }
 
 /// Computes the internal regions of the expanded drawer in DIPs.
@@ -613,10 +956,18 @@ pub fn compute_drawer_regions(width_dips: f32, height_dips: f32) -> DrawerRegion
         close_size,
     );
 
-    let theme_w = 78.0;
+    let settings_size = 28.0;
+    let settings_button = RectF::from_xywh(
+        collapse_button.left - 6.0 - settings_size,
+        header.top + (header.height() - settings_size) * 0.5,
+        settings_size,
+        settings_size,
+    );
+
+    let theme_w = 80.0;
     let theme_h = 28.0;
     let theme_button = RectF::from_xywh(
-        collapse_button.left - 8.0 - theme_w,
+        settings_button.left - 6.0 - theme_w,
         header.top + (header.height() - theme_h) * 0.5,
         theme_w,
         theme_h,
@@ -629,6 +980,7 @@ pub fn compute_drawer_regions(width_dips: f32, height_dips: f32) -> DrawerRegion
         footer,
         sigil_frame,
         theme_button,
+        settings_button,
         collapse_button,
     }
 }
@@ -710,7 +1062,79 @@ mod tests {
         assert_eq!(regions.body.top, regions.header.bottom);
         assert_eq!(regions.body.bottom, regions.footer.top);
         assert!(regions.sigil_frame.left > regions.header.left);
-        assert!(regions.theme_button.right < regions.collapse_button.left);
+        assert!(regions.theme_button.right < regions.settings_button.left);
+        assert!(regions.settings_button.right < regions.collapse_button.left);
         assert!(regions.collapse_button.right < regions.header.right);
+
+        let detail = compute_detail_view_layout(regions.body);
+        assert!(detail.status_tabs[0].right <= detail.status_tabs[1].left + 0.1);
+        assert!(detail.status_tabs[1].right <= detail.status_tabs[2].left + 0.1);
+        assert!(detail.github_link.top >= detail.meta_card.top);
+        assert!(detail.github_link.bottom <= detail.btn_copy_prompt.top);
+
+        let settings = compute_settings_view_layout(regions.body, 0.0);
+        assert!(settings.opacity_slider_track.width() > 100.0);
+        assert!(settings.blur_slider_track.width() > 100.0);
+        assert!(settings.readme_delay_slider_track.width() > 100.0);
+        assert!(settings.readme_lines_slider_track.width() > 100.0);
+        assert!(settings.content_height > settings.viewport.height());
+        assert!(regions.theme_button.width() >= 78.0);
+    }
+
+    #[test]
+    fn readme_preview_flips_sides_for_right_vs_left_dock_and_clamps_to_monitor() {
+        let monitor = PixelRect::new(0, 0, 1920, 1040);
+
+        // Docked right -> preview sits on the left of the drawer
+        let right_drawer = compute_drawer_window_rect(monitor, DockEdge::Right, 0.5, 1.0);
+        let left_place =
+            compute_readme_preview_placement(monitor, right_drawer, DockEdge::Right, 520, 1.0);
+        assert_eq!(left_place.side, ReadmePreviewSide::Left);
+        assert!(left_place.card_rect.right < right_drawer.left);
+        assert!(left_place.card_rect.left >= monitor.left);
+        assert!(left_place.card_rect.top >= monitor.top);
+        assert!(left_place.card_rect.bottom <= monitor.bottom);
+
+        // Docked left -> preview flips cleanly to the right of the drawer
+        let left_drawer = compute_drawer_window_rect(monitor, DockEdge::Left, 0.5, 1.0);
+        let right_place =
+            compute_readme_preview_placement(monitor, left_drawer, DockEdge::Left, 520, 1.0);
+        assert_eq!(right_place.side, ReadmePreviewSide::Right);
+        assert!(right_place.card_rect.left > left_drawer.right);
+        assert!(right_place.card_rect.right <= monitor.right);
+
+        // Outside-click hit check respects both drawer and README popup rects
+        assert!(!is_point_outside_windows(
+            right_drawer.left + 10,
+            right_drawer.top + 10,
+            right_drawer,
+            Some(left_place.card_rect),
+        ));
+        assert!(!is_point_outside_windows(
+            left_place.card_rect.left + 10,
+            left_place.card_rect.top + 10,
+            right_drawer,
+            Some(left_place.card_rect),
+        ));
+        assert!(is_point_outside_windows(
+            50,
+            50,
+            right_drawer,
+            Some(left_place.card_rect),
+        ));
+    }
+
+    #[test]
+    fn text_link_rects_match_measured_width_and_clamp_to_line() {
+        let line = RectF::from_xywh(24.0, 120.0, 360.0, 18.0);
+        let (ul, hit) = compute_text_link_rects(line, 140.0, 6.0);
+        assert_eq!(ul.left, 24.0);
+        assert_eq!(ul.right, 164.0);
+        assert_eq!(hit.left, 24.0);
+        assert_eq!(hit.right, 170.0);
+
+        let (ul_clamped, hit_clamped) = compute_text_link_rects(line, 500.0, 6.0);
+        assert_eq!(ul_clamped.right, line.right);
+        assert_eq!(hit_clamped.right, line.right);
     }
 }

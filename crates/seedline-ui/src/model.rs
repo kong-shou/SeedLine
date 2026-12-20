@@ -1,11 +1,16 @@
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use seedline_core::{
-    EventType, ProjectDetail, ProjectStatus, ProjectSummary, TimelineEvent, AGENT_MAP_FILE,
+    EventType, ProjectDetail, ProjectStatus, ProjectSummary, TimelineEvent, UiPreferences,
+    AGENT_MAP_FILE, MAX_README_PREVIEW_DELAY_MS, MAX_README_PREVIEW_LINES, MAX_WINDOW_OPACITY,
+    MIN_README_PREVIEW_DELAY_MS, MIN_README_PREVIEW_LINES, MIN_WINDOW_OPACITY, README_FILE,
 };
 
 use crate::layout::RectF;
+use crate::markdown::{parse_markdown, MarkdownDocument};
 
 pub const DAG_NODE_WIDTH: f32 = 148.0;
 pub const DAG_NODE_HEIGHT: f32 = 58.0;
@@ -60,12 +65,216 @@ impl TimelineViewMode {
     }
 }
 
+pub const PROJECT_STATUSES: [ProjectStatus; 3] = [
+    ProjectStatus::Active,
+    ProjectStatus::Paused,
+    ProjectStatus::Archived,
+];
+
+pub const fn status_index(status: ProjectStatus) -> usize {
+    match status {
+        ProjectStatus::Active => 0,
+        ProjectStatus::Paused => 1,
+        ProjectStatus::Archived => 2,
+    }
+}
+
+pub const fn status_from_index(index: usize) -> Option<ProjectStatus> {
+    match index {
+        0 => Some(ProjectStatus::Active),
+        1 => Some(ProjectStatus::Paused),
+        2 => Some(ProjectStatus::Archived),
+        _ => None,
+    }
+}
+
 pub fn status_label(status: ProjectStatus) -> &'static str {
     match status {
         ProjectStatus::Active => "维护中",
         ProjectStatus::Paused => "已暂停",
         ProjectStatus::Archived => "已归档",
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSlider {
+    Opacity,
+    Blur,
+    ReadmeDelay,
+    ReadmeLines,
+}
+
+/// Maps a pointer X coordinate over a horizontal slider track to normalized `0.0..=1.0`.
+pub fn slider_x_to_ratio(x: f32, track: RectF) -> f32 {
+    let w = track.width();
+    if w <= 1e-4 {
+        return 0.0;
+    }
+    ((x - track.left) / w).clamp(0.0, 1.0)
+}
+
+pub fn ratio_to_opacity(ratio: f32) -> f32 {
+    let r = ratio.clamp(0.0, 1.0);
+    UiPreferences::clamp_window_opacity(
+        MIN_WINDOW_OPACITY + (MAX_WINDOW_OPACITY - MIN_WINDOW_OPACITY) * r,
+    )
+}
+
+pub fn opacity_to_ratio(opacity: f32) -> f32 {
+    let clamped = UiPreferences::clamp_window_opacity(opacity);
+    ((clamped - MIN_WINDOW_OPACITY) / (MAX_WINDOW_OPACITY - MIN_WINDOW_OPACITY)).clamp(0.0, 1.0)
+}
+
+pub fn ratio_to_readme_delay_ms(ratio: f32) -> u32 {
+    let r = ratio.clamp(0.0, 1.0);
+    let span = (MAX_README_PREVIEW_DELAY_MS - MIN_README_PREVIEW_DELAY_MS) as f32;
+    let raw = MIN_README_PREVIEW_DELAY_MS as f32 + span * r;
+    // Snap cleanly to 100ms (0.1s) increments
+    let snapped = ((raw / 100.0).round() * 100.0) as u32;
+    UiPreferences::clamp_readme_preview_delay_ms(snapped)
+}
+
+pub fn readme_delay_ms_to_ratio(ms: u32) -> f32 {
+    let clamped = UiPreferences::clamp_readme_preview_delay_ms(ms);
+    let span = (MAX_README_PREVIEW_DELAY_MS - MIN_README_PREVIEW_DELAY_MS) as f32;
+    ((clamped - MIN_README_PREVIEW_DELAY_MS) as f32 / span).clamp(0.0, 1.0)
+}
+
+pub fn ratio_to_readme_lines(ratio: f32) -> u32 {
+    let r = ratio.clamp(0.0, 1.0);
+    let span = (MAX_README_PREVIEW_LINES - MIN_README_PREVIEW_LINES) as f32;
+    let raw = (MIN_README_PREVIEW_LINES as f32 + span * r).round() as u32;
+    UiPreferences::clamp_readme_preview_lines(raw)
+}
+
+pub fn readme_lines_to_ratio(lines: u32) -> f32 {
+    let clamped = UiPreferences::clamp_readme_preview_lines(lines);
+    let span = (MAX_README_PREVIEW_LINES - MIN_README_PREVIEW_LINES) as f32;
+    ((clamped - MIN_README_PREVIEW_LINES) as f32 / span).clamp(0.0, 1.0)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadmePreviewContent {
+    pub project_id: String,
+    pub project_name: String,
+    pub display_text: String,
+    pub document: MarkdownDocument,
+    pub shown_lines: usize,
+    pub total_lines: usize,
+    pub truncated: bool,
+    pub exists: bool,
+}
+
+/// Reads the first `max_lines` lines of `<project_dir>/README.md` for hover preview
+/// and pre-parses it into a lightweight Markdown AST for native Direct2D rendering.
+pub fn load_readme_preview(
+    project_id: &str,
+    project_name: &str,
+    project_dir: &Path,
+    max_lines: u32,
+) -> ReadmePreviewContent {
+    let limit = UiPreferences::clamp_readme_preview_lines(max_lines) as usize;
+    let readme_path = project_dir.join(README_FILE);
+
+    let Ok(file) = File::open(&readme_path) else {
+        return ReadmePreviewContent {
+            project_id: project_id.to_string(),
+            project_name: project_name.to_string(),
+            display_text: String::new(),
+            document: MarkdownDocument::default(),
+            shown_lines: 0,
+            total_lines: 0,
+            truncated: false,
+            exists: false,
+        };
+    };
+
+    let mut reader = BufReader::new(file);
+    let mut kept = Vec::with_capacity(limit.min(128));
+    let mut total_lines = 0usize;
+    let mut buf = String::new();
+
+    loop {
+        buf.clear();
+        match reader.read_line(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                total_lines += 1;
+                if kept.len() < limit {
+                    let mut line = buf.trim_end_matches(['\r', '\n']);
+                    if total_lines == 1 {
+                        line = line.trim_start_matches('\u{feff}');
+                    }
+                    kept.push(line.to_string());
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let shown_lines = kept.len();
+    let truncated = total_lines > shown_lines;
+    let display_text = kept.join("\n");
+    let document = parse_markdown(&display_text);
+    ReadmePreviewContent {
+        project_id: project_id.to_string(),
+        project_name: project_name.to_string(),
+        display_text,
+        document,
+        shown_lines,
+        total_lines,
+        truncated,
+        exists: true,
+    }
+}
+
+/// Clamps README preview vertical scroll offset within valid `[0, max_scroll]`.
+pub fn clamp_readme_scroll(scroll_y: f32, content_height: f32, viewport_height: f32) -> f32 {
+    if scroll_y.is_nan() {
+        return 0.0;
+    }
+    let max_scroll = (content_height - viewport_height).max(0.0);
+    scroll_y.clamp(0.0, max_scroll)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawerSurfaceAlphas {
+    pub body_alpha: f32,
+    pub chrome_alpha: f32,
+    pub card_overlay_alpha: f32,
+}
+
+/// Computes non-double-stacked surface alphas for the drawer body, header/footer chrome,
+/// and card overlays so dragging `window_opacity` (`45%..100%`) smoothly changes translucency
+/// both with and without DWM backdrop blur while keeping text and borders at full opacity.
+pub fn compute_drawer_surface_alphas(
+    window_opacity: f32,
+    backdrop_blur: f32,
+) -> DrawerSurfaceAlphas {
+    let op = UiPreferences::clamp_window_opacity(window_opacity);
+    let blur = UiPreferences::clamp_backdrop_blur(backdrop_blur);
+    let t = ((op - MIN_WINDOW_OPACITY) / (MAX_WINDOW_OPACITY - MIN_WINDOW_OPACITY)).clamp(0.0, 1.0);
+
+    let body_alpha = (op * (1.0 - blur * 0.24)).clamp(0.30, 1.0);
+    let chrome_alpha = (body_alpha + 0.05).min(1.0);
+    let card_overlay_alpha = (0.14 + 0.68 * t * (1.0 - blur * 0.35)).clamp(0.12, 0.92);
+
+    DrawerSurfaceAlphas {
+        body_alpha,
+        chrome_alpha,
+        card_overlay_alpha,
+    }
+}
+
+/// Computes the effective drawer body backdrop alpha given user `window_opacity` and `backdrop_blur`.
+pub fn compute_effective_surface_alpha(window_opacity: f32, backdrop_blur: f32) -> f32 {
+    compute_drawer_surface_alphas(window_opacity, backdrop_blur).body_alpha
+}
+
+/// Formats the rendered GitHub link label in the project detail metadata card so
+/// renderer measurement and pointer hit-testing always inspect the exact same string.
+pub fn format_github_link_text(url: &str) -> String {
+    format!("GitHub：{url} ↗")
 }
 
 pub fn event_type_label(ty: EventType) -> &'static str {
@@ -561,5 +770,98 @@ mod tests {
 
         assert!(!detect_new_events(&old, &same));
         assert!(detect_new_events(&old, &grown));
+    }
+
+    #[test]
+    fn status_index_roundtrips_and_slider_math_clamps_properly() {
+        for (i, st) in PROJECT_STATUSES.iter().enumerate() {
+            assert_eq!(status_index(*st), i);
+            assert_eq!(status_from_index(i), Some(*st));
+        }
+        assert_eq!(status_from_index(3), None);
+
+        let track = RectF::from_xywh(20.0, 100.0, 200.0, 8.0);
+        assert_eq!(slider_x_to_ratio(0.0, track), 0.0);
+        assert_eq!(slider_x_to_ratio(120.0, track), 0.5);
+        assert_eq!(slider_x_to_ratio(300.0, track), 1.0);
+
+        assert!((ratio_to_opacity(0.0) - MIN_WINDOW_OPACITY).abs() < 1e-6);
+        assert!((ratio_to_opacity(1.0) - MAX_WINDOW_OPACITY).abs() < 1e-6);
+        assert!((opacity_to_ratio(ratio_to_opacity(0.6)) - 0.6).abs() < 1e-5);
+
+        let clear = compute_effective_surface_alpha(1.0, 0.0);
+        let frosted = compute_effective_surface_alpha(1.0, 1.0);
+        assert!((clear - 1.0).abs() < 1e-6);
+        assert!(frosted < clear && frosted >= 0.70);
+
+        // Verify 45% opacity with 42% blur produces clearly translucent body + card composite
+        let low_blur = compute_drawer_surface_alphas(0.45, 0.42);
+        let high_blur = compute_drawer_surface_alphas(1.0, 0.42);
+        let low_combined_card =
+            low_blur.body_alpha + low_blur.card_overlay_alpha * (1.0 - low_blur.body_alpha);
+        let high_combined_card =
+            high_blur.body_alpha + high_blur.card_overlay_alpha * (1.0 - high_blur.body_alpha);
+        assert!(low_blur.body_alpha < 0.45);
+        assert!(low_combined_card < 0.55);
+        assert!(high_combined_card > 0.90);
+        assert!(high_blur.body_alpha - low_blur.body_alpha > 0.40);
+        assert_eq!(
+            format_github_link_text("https://github.com/a/b"),
+            "GitHub：https://github.com/a/b ↗"
+        );
+
+        // README preview slider conversions
+        assert_eq!(ratio_to_readme_delay_ms(0.0), MIN_README_PREVIEW_DELAY_MS);
+        assert_eq!(ratio_to_readme_delay_ms(1.0), MAX_README_PREVIEW_DELAY_MS);
+        assert!(
+            (readme_delay_ms_to_ratio(ratio_to_readme_delay_ms(0.5)) - 0.5).abs() < 0.02
+        );
+        assert_eq!(ratio_to_readme_lines(0.0), MIN_README_PREVIEW_LINES);
+        assert_eq!(ratio_to_readme_lines(1.0), MAX_README_PREVIEW_LINES);
+        assert_eq!(ratio_to_readme_lines(readme_lines_to_ratio(50)), 50);
+    }
+
+    #[test]
+    fn readme_preview_truncates_lines_handles_missing_and_clamps_scroll() {
+        let dir = std::env::temp_dir().join(format!(
+            "seedline_readme_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing README.md
+        let missing = load_readme_preview("demo", "Demo", &dir, 50);
+        assert!(!missing.exists);
+        assert_eq!(missing.shown_lines, 0);
+        assert!(!missing.truncated);
+
+        // 25-line README truncated to 12 lines
+        let content = (1..=25)
+            .map(|i| format!("Line {i}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        std::fs::write(dir.join(README_FILE), format!("\u{feff}{content}")).unwrap();
+
+        let preview = load_readme_preview("demo", "Demo", &dir, 12);
+        assert!(preview.exists);
+        assert_eq!(preview.shown_lines, 12);
+        assert_eq!(preview.total_lines, 25);
+        assert!(preview.truncated);
+        assert!(preview.display_text.starts_with("Line 1\nLine 2"));
+        assert!(preview.display_text.ends_with("Line 12"));
+
+        // Non-truncated read
+        let full = load_readme_preview("demo", "Demo", &dir, 50);
+        assert_eq!(full.shown_lines, 25);
+        assert!(!full.truncated);
+
+        // Scroll clamping
+        assert_eq!(clamp_readme_scroll(-10.0, 600.0, 300.0), 0.0);
+        assert_eq!(clamp_readme_scroll(120.0, 600.0, 300.0), 120.0);
+        assert_eq!(clamp_readme_scroll(500.0, 600.0, 300.0), 300.0);
+        assert_eq!(clamp_readme_scroll(50.0, 200.0, 300.0), 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
