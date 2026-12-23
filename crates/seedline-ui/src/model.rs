@@ -4,9 +4,10 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use seedline_core::{
-    EventType, ProjectDetail, ProjectStatus, ProjectSummary, TimelineEvent, UiPreferences,
-    AGENT_MAP_FILE, MAX_README_PREVIEW_DELAY_MS, MAX_README_PREVIEW_LINES, MAX_WINDOW_OPACITY,
-    MIN_README_PREVIEW_DELAY_MS, MIN_README_PREVIEW_LINES, MIN_WINDOW_OPACITY, README_FILE,
+    compare_iso_timestamps, EventType, ProjectDetail, ProjectSortMode, ProjectStatus,
+    ProjectSummary, TimelineEvent, UiPreferences, AGENT_MAP_FILE, MAX_README_PREVIEW_DELAY_MS,
+    MAX_README_PREVIEW_LINES, MAX_WINDOW_OPACITY, MIN_README_PREVIEW_DELAY_MS,
+    MIN_README_PREVIEW_LINES, MIN_WINDOW_OPACITY, README_FILE,
 };
 
 use crate::layout::RectF;
@@ -140,6 +141,15 @@ pub fn readme_delay_ms_to_ratio(ms: u32) -> f32 {
     ((clamped - MIN_README_PREVIEW_DELAY_MS) as f32 / span).clamp(0.0, 1.0)
 }
 
+pub fn format_readme_delay_label(delay_ms: u32) -> String {
+    let clamped = UiPreferences::clamp_readme_preview_delay_ms(delay_ms);
+    if clamped == 0 {
+        "0.0s (即时)".to_string()
+    } else {
+        format!("{:.1}s", clamped as f32 / 1000.0)
+    }
+}
+
 pub fn ratio_to_readme_lines(ratio: f32) -> u32 {
     let r = ratio.clamp(0.0, 1.0);
     let span = (MAX_README_PREVIEW_LINES - MIN_README_PREVIEW_LINES) as f32;
@@ -228,13 +238,52 @@ pub fn load_readme_preview(
     }
 }
 
-/// Clamps README preview vertical scroll offset within valid `[0, max_scroll]`.
-pub fn clamp_readme_scroll(scroll_y: f32, content_height: f32, viewport_height: f32) -> f32 {
+/// Clamps any vertical scroll offset within valid `[0, max_scroll]`.
+pub fn clamp_vertical_scroll(scroll_y: f32, content_height: f32, viewport_height: f32) -> f32 {
     if scroll_y.is_nan() {
         return 0.0;
     }
     let max_scroll = (content_height - viewport_height).max(0.0);
     scroll_y.clamp(0.0, max_scroll)
+}
+
+/// Clamps README preview vertical scroll offset within valid `[0, max_scroll]`.
+pub fn clamp_readme_scroll(scroll_y: f32, content_height: f32, viewport_height: f32) -> f32 {
+    clamp_vertical_scroll(scroll_y, content_height, viewport_height)
+}
+
+/// Toggles whether `event_id` is expanded in the vertical timeline list.
+/// Returns `true` if the card is now expanded, `false` if collapsed.
+pub fn toggle_expanded_event(expanded: &mut HashSet<String>, event_id: &str) -> bool {
+    if expanded.remove(event_id) {
+        false
+    } else {
+        expanded.insert(event_id.to_string());
+        true
+    }
+}
+
+/// Formats full metadata shown when a vertical timeline event card is expanded.
+pub fn format_expanded_event_meta(ev: &TimelineEvent) -> String {
+    let parents = if ev.parent_ids.is_empty() {
+        "root".to_string()
+    } else {
+        ev.parent_ids.join(", ")
+    };
+    let mut parts = vec![
+        format!("父节点：{parents}"),
+        format!("维护：{} / {}", ev.harness, ev.session),
+    ];
+    if let Some(ref ref_id) = ev.ref_node_id {
+        parts.push(format!("修正目标：{ref_id}"));
+    }
+    if let Some(ref commit) = ev.commit_hash {
+        parts.push(format!("commit：{commit}"));
+    }
+    if let Some(ref tag) = ev.tag {
+        parts.push(format!("tag：{tag}"));
+    }
+    parts.join(" · ")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -291,6 +340,45 @@ pub fn event_type_label(ty: EventType) -> &'static str {
     }
 }
 
+pub const PROJECT_SORT_MODES: [ProjectSortMode; 5] = [
+    ProjectSortMode::UpdatedAt,
+    ProjectSortMode::CreatedAt,
+    ProjectSortMode::Name,
+    ProjectSortMode::EventCount,
+    ProjectSortMode::Custom,
+];
+
+pub fn project_sort_mode_label(mode: ProjectSortMode) -> &'static str {
+    match mode {
+        ProjectSortMode::UpdatedAt => "最近更新",
+        ProjectSortMode::CreatedAt => "最新创建",
+        ProjectSortMode::Name => "名称",
+        ProjectSortMode::EventCount => "节点数",
+        ProjectSortMode::Custom => "自定义",
+    }
+}
+
+pub fn project_sort_dir_label(mode: ProjectSortMode, desc: bool) -> &'static str {
+    if mode == ProjectSortMode::Custom {
+        "↕"
+    } else if desc {
+        "↓"
+    } else {
+        "↑"
+    }
+}
+
+/// Cycles to the next sort mode along with its natural default direction (`true` = descending).
+pub fn next_project_sort_mode(mode: ProjectSortMode) -> (ProjectSortMode, bool) {
+    match mode {
+        ProjectSortMode::UpdatedAt => (ProjectSortMode::CreatedAt, true),
+        ProjectSortMode::CreatedAt => (ProjectSortMode::Name, false),
+        ProjectSortMode::Name => (ProjectSortMode::EventCount, true),
+        ProjectSortMode::EventCount => (ProjectSortMode::Custom, true),
+        ProjectSortMode::Custom => (ProjectSortMode::UpdatedAt, true),
+    }
+}
+
 pub fn filter_projects(
     projects: &[ProjectSummary],
     filter: ProjectFilter,
@@ -299,6 +387,148 @@ pub fn filter_projects(
         .iter()
         .filter(|p| filter.matches(p.project.status))
         .collect()
+}
+
+/// Filters and sorts projects deterministically according to `mode`, `desc`, and `custom_order`.
+pub fn filter_and_sort_projects<'a>(
+    projects: &'a [ProjectSummary],
+    filter: ProjectFilter,
+    mode: ProjectSortMode,
+    desc: bool,
+    custom_order: &[String],
+) -> Vec<&'a ProjectSummary> {
+    let mut items: Vec<&'a ProjectSummary> = projects
+        .iter()
+        .filter(|p| filter.matches(p.project.status))
+        .collect();
+    sort_project_refs(&mut items, mode, desc, custom_order);
+    items
+}
+
+fn sort_project_refs(
+    items: &mut [&ProjectSummary],
+    mode: ProjectSortMode,
+    desc: bool,
+    custom_order: &[String],
+) {
+    let custom_rank: HashMap<&str, usize> = if mode == ProjectSortMode::Custom {
+        custom_order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    items.sort_by(|a, b| {
+        let primary = match mode {
+            ProjectSortMode::UpdatedAt => {
+                let ord = compare_iso_timestamps(&a.project.updated_at, &b.project.updated_at);
+                if desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            }
+            ProjectSortMode::CreatedAt => {
+                let ord = compare_iso_timestamps(&a.project.created_at, &b.project.created_at);
+                if desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            }
+            ProjectSortMode::Name => {
+                let ord = a
+                    .project
+                    .name
+                    .to_lowercase()
+                    .cmp(&b.project.name.to_lowercase())
+                    .then_with(|| a.project.id.cmp(&b.project.id));
+                if desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            }
+            ProjectSortMode::EventCount => {
+                let ord = a.event_count.cmp(&b.event_count);
+                if desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            }
+            ProjectSortMode::Custom => {
+                let ra = custom_rank.get(a.project.id.as_str()).copied();
+                let rb = custom_rank.get(b.project.id.as_str()).copied();
+                match (ra, rb) {
+                    (Some(ia), Some(ib)) => ia.cmp(&ib),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => {
+                        compare_iso_timestamps(&b.project.updated_at, &a.project.updated_at)
+                    }
+                }
+            }
+        };
+
+        primary
+            .then_with(|| compare_iso_timestamps(&b.project.updated_at, &a.project.updated_at))
+            .then_with(|| a.project.id.cmp(&b.project.id))
+    });
+}
+
+/// Reorders `visible_ids[from_visible_idx]` into `insert_visible_idx` (`0..=visible_ids.len()`)
+/// and merges the resulting visible order back into the matching slots of `all_sorted_ids`,
+/// preserving the relative positions of projects hidden by an active status filter.
+/// Returns `None` if the drop position is a no-op or out of range.
+pub fn apply_filtered_reorder(
+    all_sorted_ids: &[String],
+    visible_ids: &[String],
+    from_visible_idx: usize,
+    insert_visible_idx: usize,
+) -> Option<Vec<String>> {
+    if from_visible_idx >= visible_ids.len() || visible_ids.len() < 2 {
+        return None;
+    }
+    let clamped_insert = insert_visible_idx.min(visible_ids.len());
+    if clamped_insert == from_visible_idx || clamped_insert == from_visible_idx + 1 {
+        return None;
+    }
+
+    let mut reordered_vis: Vec<String> = visible_ids.to_vec();
+    let moved = reordered_vis.remove(from_visible_idx);
+    let target = if clamped_insert > from_visible_idx {
+        clamped_insert - 1
+    } else {
+        clamped_insert
+    };
+    reordered_vis.insert(target, moved);
+
+    let vis_set: HashSet<&str> = visible_ids.iter().map(|s| s.as_str()).collect();
+    let mut vis_iter = reordered_vis.into_iter();
+    let mut merged = Vec::with_capacity(all_sorted_ids.len());
+
+    for id in all_sorted_ids {
+        if vis_set.contains(id.as_str()) {
+            if let Some(next_vis) = vis_iter.next() {
+                merged.push(next_vis);
+            }
+        } else {
+            merged.push(id.clone());
+        }
+    }
+
+    // Defensive append if caller passed any extra visible ID absent from all_sorted_ids
+    for remaining in vis_iter {
+        if !merged.contains(&remaining) {
+            merged.push(remaining);
+        }
+    }
+
+    Some(merged)
 }
 
 /// Formats a compact readable timestamp like `2026-12-21 00:08` from an ISO-8601 string.
@@ -810,8 +1040,12 @@ mod tests {
             "GitHub：https://github.com/a/b ↗"
         );
 
-        // README preview slider conversions
-        assert_eq!(ratio_to_readme_delay_ms(0.0), MIN_README_PREVIEW_DELAY_MS);
+        // README preview slider conversions (0ms – 8000ms)
+        assert_eq!(MIN_README_PREVIEW_DELAY_MS, 0);
+        assert_eq!(ratio_to_readme_delay_ms(0.0), 0);
+        assert_eq!(readme_delay_ms_to_ratio(0), 0.0);
+        assert_eq!(format_readme_delay_label(0), "0.0s (即时)");
+        assert_eq!(format_readme_delay_label(3000), "3.0s");
         assert_eq!(ratio_to_readme_delay_ms(1.0), MAX_README_PREVIEW_DELAY_MS);
         assert!(
             (readme_delay_ms_to_ratio(ratio_to_readme_delay_ms(0.5)) - 0.5).abs() < 0.02
@@ -863,5 +1097,108 @@ mod tests {
         assert_eq!(clamp_readme_scroll(50.0, 200.0, 300.0), 0.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_inspector_scroll_clamping_and_vertical_list_expand_toggle() {
+        // Inspector scroll clamps NaN, negative, in-range, overflow, and non-overflowing text
+        assert_eq!(clamp_vertical_scroll(f32::NAN, 120.0, 48.0), 0.0);
+        assert_eq!(clamp_vertical_scroll(-20.0, 120.0, 48.0), 0.0);
+        assert_eq!(clamp_vertical_scroll(32.0, 120.0, 48.0), 32.0);
+        assert_eq!(clamp_vertical_scroll(200.0, 120.0, 48.0), 72.0);
+        assert_eq!(clamp_vertical_scroll(15.0, 36.0, 48.0), 0.0);
+
+        // Expand / collapse toggle behavior
+        let mut expanded = HashSet::new();
+        assert!(toggle_expanded_event(&mut expanded, "ev_0003"));
+        assert!(expanded.contains("ev_0003"));
+        assert!(!toggle_expanded_event(&mut expanded, "ev_0003"));
+        assert!(!expanded.contains("ev_0003"));
+
+        // Expanded metadata includes full parent_ids, commit, tag, and ref_node_id
+        let mut ev = make_event(4, EventType::Correction, "main", &["ev_0002", "ev_0003"], "Long doc");
+        ev.commit_hash = Some("1234567890abcdef".into());
+        ev.tag = Some("v1.0.0".into());
+        ev.ref_node_id = Some("ev_0001".into());
+        let meta = format_expanded_event_meta(&ev);
+        assert!(meta.contains("ev_0002, ev_0003"));
+        assert!(meta.contains("1234567890abcdef"));
+        assert!(meta.contains("v1.0.0"));
+        assert!(meta.contains("ev_0001"));
+    }
+
+    #[test]
+    fn project_sorting_modes_and_filtered_custom_reorder_work_cleanly() {
+        let mk = |id: &str, name: &str, status: ProjectStatus, created: &str, updated: &str, count: usize| {
+            ProjectSummary {
+                project: seedline_core::ProjectMeta {
+                    id: id.into(),
+                    name: name.into(),
+                    description: String::new(),
+                    path: format!("D:\\work\\{id}"),
+                    github_url: None,
+                    created_at: created.into(),
+                    status,
+                    updated_at: updated.into(),
+                    last_harness: "CLI".into(),
+                    last_session: "S".into(),
+                    last_session_id: None,
+                },
+                path_exists: true,
+                event_count: count,
+            }
+        };
+
+        let projects = vec![
+            mk("a", "Zebra", ProjectStatus::Active, "2026-01-01T00:00:00+08:00", "2026-03-01T00:00:00+08:00", 2),
+            mk("b", "alpha", ProjectStatus::Paused, "2026-02-01T00:00:00+08:00", "2026-04-01T00:00:00+08:00", 5),
+            mk("c", "Middle", ProjectStatus::Active, "2026-03-01T00:00:00+08:00", "2026-02-01T00:00:00+08:00", 9),
+            mk("d", "Beta", ProjectStatus::Active, "2026-01-15T00:00:00+08:00", "2026-01-15T00:00:00+08:00", 1),
+        ];
+
+        fn ids<'a>(list: Vec<&'a ProjectSummary>) -> Vec<&'a str> {
+            list.into_iter().map(|p| p.project.id.as_str()).collect()
+        }
+
+        assert_eq!(
+            ids(filter_and_sort_projects(&projects, ProjectFilter::All, ProjectSortMode::UpdatedAt, true, &[])),
+            vec!["b", "a", "c", "d"]
+        );
+        assert_eq!(
+            ids(filter_and_sort_projects(&projects, ProjectFilter::All, ProjectSortMode::CreatedAt, true, &[])),
+            vec!["c", "b", "d", "a"]
+        );
+        assert_eq!(
+            ids(filter_and_sort_projects(&projects, ProjectFilter::All, ProjectSortMode::Name, false, &[])),
+            vec!["b", "d", "c", "a"]
+        );
+        assert_eq!(
+            ids(filter_and_sort_projects(&projects, ProjectFilter::All, ProjectSortMode::EventCount, true, &[])),
+            vec!["c", "b", "a", "d"]
+        );
+
+        // Custom order puts listed items first and unknown items after them by updated_at desc
+        let custom = vec!["d".to_string(), "c".to_string()];
+        assert_eq!(
+            ids(filter_and_sort_projects(&projects, ProjectFilter::All, ProjectSortMode::Custom, true, &custom)),
+            vec!["d", "c", "b", "a"]
+        );
+
+        // Filtered reorder preserves hidden Paused item "b" at its original slot (index 0)
+        let all_ids: Vec<String> = vec!["b", "a", "c", "d"].into_iter().map(String::from).collect();
+        let vis_ids: Vec<String> = vec!["a", "c", "d"].into_iter().map(String::from).collect();
+        // No-op drops return None
+        assert_eq!(apply_filtered_reorder(&all_ids, &vis_ids, 1, 1), None);
+        assert_eq!(apply_filtered_reorder(&all_ids, &vis_ids, 1, 2), None);
+        // Drag "d" (2) before "a" (0)
+        assert_eq!(
+            apply_filtered_reorder(&all_ids, &vis_ids, 2, 0),
+            Some(vec!["b", "d", "a", "c"].into_iter().map(String::from).collect())
+        );
+        // Drag "a" (0) past last visible item "d" (3)
+        assert_eq!(
+            apply_filtered_reorder(&all_ids, &vis_ids, 0, 3),
+            Some(vec!["b", "c", "d", "a"].into_iter().map(String::from).collect())
+        );
     }
 }

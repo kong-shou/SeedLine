@@ -1,14 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::time::Instant;
 
 use seedline_core::{
-    project_log_dir, DockEdge, ProjectDetail, ProjectStatus, ProjectSummary, SeedLineError,
-    SeedLineService, ThemeMode, UiPreferences, DEFAULT_AUTO_COLLAPSE_ON_OUTSIDE_CLICK,
-    DEFAULT_BACKDROP_BLUR, DEFAULT_README_PREVIEW_DELAY_MS, DEFAULT_README_PREVIEW_LINES,
-    DEFAULT_WINDOW_OPACITY,
+    project_log_dir, DockEdge, ProjectDetail, ProjectSortMode, ProjectStatus, ProjectSummary,
+    SeedLineError, SeedLineService, ThemeMode, UiPreferences,
+    DEFAULT_AUTO_COLLAPSE_ON_OUTSIDE_CLICK, DEFAULT_BACKDROP_BLUR,
+    DEFAULT_README_PREVIEW_DELAY_MS, DEFAULT_README_PREVIEW_LINES, DEFAULT_WINDOW_OPACITY,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -20,7 +20,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GWLP_USERDATA, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MSG,
+    GetWindowLongPtrW, GWLP_USERDATA, IDC_ARROW, IDC_HAND, IDC_SIZENS, KillTimer, LoadCursorW,
+    MSG,
     PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow, SW_HIDE,
     SW_SHOW, SW_SHOWNOACTIVATE, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
@@ -28,32 +29,38 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::anim::{DrawerAnimPhase, MotionEngine, ReadmePreviewAnimPhase, FRAME_INTERVAL_MS};
+use crate::anim::{DrawerAnimPhase, MotionEngine, ReadmePreviewAnimPhase};
 use crate::layout::{
-    compute_detail_view_layout, compute_drawer_regions, compute_drawer_window_rect,
+    build_readme_preview_placement, compute_dag_inspector_summary_rect, compute_detail_view_layout,
+    compute_drag_insert_index, compute_drawer_regions, compute_drawer_window_rect,
     compute_list_view_layout, compute_pill_window_rect, compute_project_card_rect,
     compute_readme_preview_placement, compute_settings_view_layout, compute_snap_preview_rect,
-    compute_text_link_rects, detect_snap_edge, is_point_outside_windows, snap_to_nearest_edge,
-    PixelRect, PointF, ReadmePreviewPlacement, RectF, DRAWER_BORDER_WIDTH, EVENT_CARD_GAP,
-    EVENT_CARD_HEIGHT, PROJECT_CARD_GAP, PROJECT_CARD_HEIGHT, README_FOOTER_HEIGHT,
+    compute_text_link_rects, compute_variable_event_card_rects, detect_snap_edge,
+    is_point_outside_windows, snap_to_nearest_edge, PixelRect, PointF, ReadmePreviewPlacement,
+    RectF, DRAWER_BORDER_WIDTH, PROJECT_CARD_GAP, PROJECT_CARD_HEIGHT, README_FOOTER_HEIGHT,
     README_HEADER_HEIGHT, SNAP_THRESHOLD_DIPS,
 };
 use crate::model::{
-    clamp_readme_scroll, detect_new_events, filter_projects, format_agent_map_prompt,
-    format_github_link_text, load_readme_preview, ratio_to_opacity, ratio_to_readme_delay_ms,
-    ratio_to_readme_lines, slider_x_to_ratio, snapshot_event_counts, status_from_index,
-    status_index, status_label, DagLayout, ProjectFilter, ReadmePreviewContent, SettingsSlider,
-    TimelineViewMode,
+    apply_filtered_reorder, clamp_readme_scroll, clamp_vertical_scroll, detect_new_events,
+    filter_and_sort_projects, format_agent_map_prompt, format_github_link_text,
+    load_readme_preview, next_project_sort_mode, opacity_to_ratio, project_sort_mode_label,
+    ratio_to_opacity, ratio_to_readme_delay_ms, ratio_to_readme_lines, readme_delay_ms_to_ratio,
+    readme_lines_to_ratio, slider_x_to_ratio, snapshot_event_counts, status_from_index,
+    status_index, status_label, toggle_expanded_event, DagLayout, ProjectFilter,
+    ReadmePreviewContent, SettingsSlider, TimelineViewMode,
 };
-use crate::renderer::{DrawerHoverTarget, DrawerRenderState, DrawerViewState, Renderer};
+use crate::renderer::{
+    DrawerHoverTarget, DrawerRenderState, DrawerViewState, ListDragRenderState, Renderer,
+};
 use crate::system::{
     apply_window_backdrop_blur, copy_text_to_clipboard, detach_standalone_console,
     enable_per_monitor_dpi, is_autostart_enabled, is_fullscreen_app_active,
-    is_system_reduced_motion, monitor_work_area_for_point, monitor_work_area_for_window,
-    open_path_or_url, set_autostart_enabled, set_outside_click_suppressed, window_dpi_scale,
-    OutsideClickHook, TrayIcon, CMD_DOCK_BOTTOM, CMD_DOCK_LEFT, CMD_DOCK_RIGHT, CMD_DOCK_TOP,
-    CMD_EXIT, CMD_OPEN_SETTINGS, CMD_THEME_DARK, CMD_THEME_LIGHT, CMD_TOGGLE_AUTOSTART,
-    CMD_TOGGLE_DRAWER, CMD_TOGGLE_REDUCED_MOTION, WM_OUTSIDE_CLICK, WM_TRAY_ICON,
+    is_system_reduced_motion, monitor_refresh_rate_hz_for_window, monitor_work_area_for_point,
+    monitor_work_area_for_window, open_path_or_url, set_autostart_enabled,
+    set_outside_click_suppressed, window_dpi_scale, FramePacer, OutsideClickHook, QpcClock,
+    TrayIcon, CMD_DOCK_BOTTOM, CMD_DOCK_LEFT, CMD_DOCK_RIGHT, CMD_DOCK_TOP, CMD_EXIT,
+    CMD_OPEN_SETTINGS, CMD_THEME_DARK, CMD_THEME_LIGHT, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_DRAWER,
+    CMD_TOGGLE_REDUCED_MOTION, WM_ANIM_FRAME, WM_OUTSIDE_CLICK, WM_TRAY_ICON,
 };
 use crate::theme::ThemePalette;
 use crate::watcher::{FileWatcher, WM_DATA_CHANGED};
@@ -64,18 +71,22 @@ const README_CLASS: PCWSTR = w!("SeedLineReadmePreviewWindow");
 
 const FULLSCREEN_TIMER_ID: usize = 1;
 const FULLSCREEN_POLL_MS: u32 = 1500;
-const ANIM_TIMER_ID: usize = 3;
 const PREFS_SAVE_TIMER_ID: usize = 4;
 const PREFS_SAVE_DEBOUNCE_MS: u32 = 250;
 const README_HOVER_TIMER_ID: usize = 5;
 const README_CLOSE_GRACE_TIMER_ID: usize = 6;
 const README_CLOSE_GRACE_MS: u32 = 240;
+const LIST_DRAG_HOLD_TIMER_ID: usize = 7;
+const LIST_DRAG_HOLD_MS: u32 = 260;
+const LIST_DRAG_SCROLL_TIMER_ID: usize = 8;
+const LIST_DRAG_SCROLL_MS: u32 = 16;
 const DRAG_THRESHOLD_PX: i32 = 4;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
 const MK_SHIFT: usize = 0x0004;
 const MK_CONTROL: usize = 0x0008;
 
@@ -93,8 +104,10 @@ struct AppState {
     prefs: UiPreferences,
     prefs_save_pending: bool,
     motion: MotionEngine,
-    anim_timer_running: bool,
-    last_anim_tick: Instant,
+    frame_pacer: Option<FramePacer>,
+    anim_running: bool,
+    qpc_clock: QpcClock,
+    refresh_rate_hz: u32,
     expanded: bool,
     settings_open: bool,
     settings_scroll_y: f32,
@@ -114,9 +127,11 @@ struct AppState {
     selected_project: Option<ProjectDetail>,
     timeline_mode: TimelineViewMode,
     timeline_scroll_y: f32,
+    expanded_event_ids: HashSet<String>,
     dag_layout: DagLayout,
     dag_scroll_x: f32,
     dag_scroll_y: f32,
+    dag_inspector_scroll_y: f32,
     selected_event_id: Option<String>,
     toast_message: Option<String>,
     // Hover README.md preview popover state
@@ -124,6 +139,8 @@ struct AppState {
     readme_hover_card_idx: Option<usize>,
     readme_content: Option<ReadmePreviewContent>,
     readme_placement: Option<ReadmePreviewPlacement>,
+    readme_last_pointer_y_screen: Option<i32>,
+    readme_close_grace_active: bool,
     readme_scroll_y: f32,
     readme_mouse_inside: bool,
     readme_tracking_mouse: bool,
@@ -138,6 +155,12 @@ struct AppState {
     dag_dragging: bool,
     dag_drag_start: PointF,
     dag_drag_origin_scroll: (f32, f32),
+    // Long-press drag-to-reorder state for project list
+    list_drag_candidate: Option<(usize, PointF, f32)>,
+    list_drag_active: Option<ListDragRenderState>,
+    list_drag_scroll_timer: bool,
+    list_drag_just_finished: bool,
+    last_list_drag_drop: Option<Instant>,
 }
 
 impl AppState {
@@ -196,22 +219,59 @@ impl AppState {
         }
     }
 
-    /// Starts the 60fps `WM_TIMER` ONLY while at least one animation is running,
-    /// and kills it immediately when idle so SeedLine consumes 0% CPU at rest.
+    /// Drives the adaptive high-refresh-rate frame pacer ONLY while at least one animation is
+    /// running, and parks it (releasing `timeEndPeriod(1)`) immediately at rest -> 0% idle CPU.
     fn sync_anim_timer(&mut self) {
         let active = self.motion.has_active();
-        if active && !self.anim_timer_running {
-            self.last_anim_tick = Instant::now();
-            unsafe {
-                SetTimer(self.hwnd, ANIM_TIMER_ID, FRAME_INTERVAL_MS, None);
+        if active && !self.anim_running {
+            self.refresh_monitor_rate();
+            self.qpc_clock.reset();
+            if let Some(ref pacer) = self.frame_pacer {
+                pacer.set_active(true);
             }
-            self.anim_timer_running = true;
-        } else if !active && self.anim_timer_running {
-            unsafe {
-                let _ = KillTimer(self.hwnd, ANIM_TIMER_ID);
+            self.anim_running = true;
+        } else if !active && self.anim_running {
+            if let Some(ref pacer) = self.frame_pacer {
+                pacer.set_active(false);
             }
-            self.anim_timer_running = false;
+            self.anim_running = false;
         }
+    }
+
+    fn refresh_monitor_rate(&mut self) {
+        let hz = monitor_refresh_rate_hz_for_window(self.hwnd);
+        if hz != self.refresh_rate_hz {
+            self.refresh_rate_hz = hz;
+            if let Some(ref pacer) = self.frame_pacer {
+                pacer.set_refresh_rate_hz(hz);
+            }
+        }
+    }
+
+    fn sync_settings_motion_immediate(&mut self) {
+        self.motion.sync_settings_immediate(
+            opacity_to_ratio(self.prefs.window_opacity),
+            self.prefs.backdrop_blur,
+            readme_delay_ms_to_ratio(self.prefs.readme_preview_delay_ms),
+            readme_lines_to_ratio(self.prefs.readme_preview_lines),
+            self.prefs.auto_collapse_on_outside_click,
+            self.prefs.autostart,
+            self.prefs.reduced_motion,
+        );
+    }
+
+    fn update_settings_slider_hover_motion(&mut self) {
+        let active = [
+            self.active_slider == Some(SettingsSlider::Opacity)
+                || self.drawer_hover == DrawerHoverTarget::OpacitySlider,
+            self.active_slider == Some(SettingsSlider::Blur)
+                || self.drawer_hover == DrawerHoverTarget::BlurSlider,
+            self.active_slider == Some(SettingsSlider::ReadmeDelay)
+                || self.drawer_hover == DrawerHoverTarget::ReadmeDelaySlider,
+            self.active_slider == Some(SettingsSlider::ReadmeLines)
+                || self.drawer_hover == DrawerHoverTarget::ReadmeLinesSlider,
+        ];
+        self.motion.set_slider_active_states(active);
     }
 
     fn schedule_prefs_save(&mut self) {
@@ -254,7 +314,26 @@ impl AppState {
         self.readme_hover_card_idx = None;
     }
 
+    fn is_readme_trigger_suppressed(&self) -> bool {
+        !self.expanded
+            || self.settings_open
+            || self.selected_project.is_some()
+            || self.motion.drawer_phase == DrawerAnimPhase::Collapsing
+            || self.list_drag_active.is_some()
+            || self.list_drag_candidate.is_some()
+            || self
+                .last_list_drag_drop
+                .is_some_and(|t| t.elapsed().as_millis() < 400)
+    }
+
+    fn is_readme_position_locked(&self) -> bool {
+        self.readme_mouse_inside
+            || self.readme_close_grace_active
+            || self.motion.readme_phase == ReadmePreviewAnimPhase::Hiding
+    }
+
     fn cancel_readme_close_grace(&mut self) {
+        self.readme_close_grace_active = false;
         unsafe {
             let _ = KillTimer(self.hwnd, README_CLOSE_GRACE_TIMER_ID);
         }
@@ -262,6 +341,9 @@ impl AppState {
 
     fn schedule_readme_close_grace(&mut self) {
         if self.readme_visible {
+            self.readme_close_grace_active = true;
+            // Anti-chase lock: freeze popover & connector endpoints while pointer transits out
+            self.motion.freeze_readme_position();
             unsafe {
                 SetTimer(
                     self.hwnd,
@@ -273,16 +355,117 @@ impl AppState {
         }
     }
 
-    fn arm_readme_hover_for_card(&mut self, card_idx: usize) {
+    fn apply_animated_readme_placement(&mut self) {
+        if !self.readme_visible {
+            return;
+        }
+        let work_area = monitor_work_area_for_window(self.hwnd);
+        let placement = build_readme_preview_placement(
+            work_area,
+            self.window_rect,
+            self.prefs.dock_edge,
+            self.motion.readme_card_top.value.round() as i32,
+            self.motion.readme_drawer_anchor_y.value.round() as i32,
+            self.dpi_scale,
+        );
+        self.readme_placement = Some(placement);
+    }
+
+    fn update_readme_follow_target(&mut self, pointer_y_screen: i32, snap_immediate: bool) {
+        let work_area = monitor_work_area_for_window(self.hwnd);
+        let target = compute_readme_preview_placement(
+            work_area,
+            self.window_rect,
+            self.prefs.dock_edge,
+            pointer_y_screen,
+            self.dpi_scale,
+        );
+        if snap_immediate || self.motion.reduced_motion {
+            self.motion.snap_readme_position(
+                target.card_rect.top as f32,
+                target.drawer_anchor_y_screen as f32,
+            );
+            self.readme_placement = Some(target);
+        } else {
+            self.motion.set_readme_position_target(
+                target.card_rect.top as f32,
+                target.drawer_anchor_y_screen as f32,
+            );
+            if self.readme_placement.is_none()
+                || (!self.motion.readme_card_top.is_active()
+                    && !self.motion.readme_drawer_anchor_y.is_active())
+            {
+                self.readme_placement = Some(target);
+            }
+        }
+    }
+
+    fn visible_projects(&self) -> Vec<&ProjectSummary> {
+        filter_and_sort_projects(
+            &self.projects,
+            self.active_filter,
+            self.prefs.project_sort_mode,
+            self.prefs.project_sort_desc,
+            &self.prefs.custom_project_order,
+        )
+    }
+
+    fn cancel_list_drag(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, LIST_DRAG_HOLD_TIMER_ID);
+            if self.list_drag_scroll_timer {
+                let _ = KillTimer(self.hwnd, LIST_DRAG_SCROLL_TIMER_ID);
+                self.list_drag_scroll_timer = false;
+            }
+        }
+        let was_active = self.list_drag_active.take().is_some();
+        self.list_drag_candidate = None;
+        if was_active {
+            self.last_list_drag_drop = Some(Instant::now());
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.render_current();
+        }
+    }
+
+    fn update_list_drag_scroll_timer(&mut self) {
+        let need_timer = self.list_drag_active.is_some_and(|d| {
+            let (w_dips, h_dips) = self.drawer_dips();
+            let regions = compute_drawer_regions(w_dips, h_dips);
+            let vp = compute_list_view_layout(regions.body).list_viewport;
+            d.current_y_dips < vp.top + 36.0 || d.current_y_dips > vp.bottom - 36.0
+        });
+        if need_timer && !self.list_drag_scroll_timer {
+            unsafe {
+                SetTimer(
+                    self.hwnd,
+                    LIST_DRAG_SCROLL_TIMER_ID,
+                    LIST_DRAG_SCROLL_MS,
+                    None,
+                );
+            }
+            self.list_drag_scroll_timer = true;
+        } else if !need_timer && self.list_drag_scroll_timer {
+            unsafe {
+                let _ = KillTimer(self.hwnd, LIST_DRAG_SCROLL_TIMER_ID);
+            }
+            self.list_drag_scroll_timer = false;
+        }
+    }
+
+    fn arm_readme_hover_for_card(&mut self, card_idx: usize, pointer_y_screen: i32) {
+        if self.is_readme_trigger_suppressed() {
+            self.cancel_readme_hover_timer();
+            return;
+        }
         self.cancel_readme_close_grace();
-        let Some(item) = filter_projects(&self.projects, self.active_filter)
-            .get(card_idx)
-            .copied()
-        else {
+        let Some(item) = self.visible_projects().get(card_idx).copied() else {
             self.cancel_readme_hover_timer();
             return;
         };
         let project_id = item.project.id.clone();
+        self.readme_last_pointer_y_screen = Some(pointer_y_screen);
 
         if self.readme_visible
             && self
@@ -292,11 +475,22 @@ impl AppState {
         {
             if self.motion.readme_phase == ReadmePreviewAnimPhase::Hiding {
                 self.motion.start_readme_show();
-                self.sync_anim_timer();
-                self.render_readme_windows();
             }
             self.readme_hover_project_id = Some(project_id);
             self.readme_hover_card_idx = Some(card_idx);
+            self.update_readme_follow_target(pointer_y_screen, false);
+            self.sync_anim_timer();
+            self.render_readme_windows();
+            return;
+        }
+
+        let delay = UiPreferences::clamp_readme_preview_delay_ms(
+            self.prefs.readme_preview_delay_ms,
+        );
+        if delay == 0 {
+            self.readme_hover_project_id = Some(project_id);
+            self.readme_hover_card_idx = Some(card_idx);
+            self.open_readme_preview_for_hovered_card();
             return;
         }
 
@@ -309,9 +503,6 @@ impl AppState {
         {
             self.readme_hover_project_id = Some(project_id);
             self.readme_hover_card_idx = Some(card_idx);
-            let delay = UiPreferences::clamp_readme_preview_delay_ms(
-                self.prefs.readme_preview_delay_ms,
-            );
             unsafe {
                 SetTimer(self.hwnd, README_HOVER_TIMER_ID, delay, None);
             }
@@ -322,7 +513,7 @@ impl AppState {
         unsafe {
             let _ = KillTimer(self.hwnd, README_HOVER_TIMER_ID);
         }
-        if !self.expanded || self.settings_open || self.selected_project.is_some() {
+        if self.is_readme_trigger_suppressed() {
             return;
         }
         let Some(card_idx) = self.readme_hover_card_idx else {
@@ -333,7 +524,7 @@ impl AppState {
         }
 
         let (proj_id, proj_name, proj_path) = {
-            let filtered = filter_projects(&self.projects, self.active_filter);
+            let filtered = self.visible_projects();
             let Some(item) = filtered.get(card_idx) else {
                 return;
             };
@@ -350,20 +541,22 @@ impl AppState {
         let (w_dips, h_dips) = self.drawer_dips();
         let regions = compute_drawer_regions(w_dips, h_dips);
         let list_layout = compute_list_view_layout(regions.body);
-        let card_rect = compute_project_card_rect(list_layout.list_viewport, card_idx, self.list_scroll_y);
-        let card_mid_y_dips = ((card_rect.top + card_rect.bottom) * 0.5)
-            .clamp(list_layout.list_viewport.top + 8.0, list_layout.list_viewport.bottom - 8.0);
-        let anchor_y_screen =
-            self.window_rect.top + (card_mid_y_dips * self.dpi_scale).round() as i32;
-
-        let work_area = monitor_work_area_for_window(self.hwnd);
-        let placement = compute_readme_preview_placement(
-            work_area,
-            self.window_rect,
-            self.prefs.dock_edge,
-            anchor_y_screen,
-            self.dpi_scale,
+        let card_rect =
+            compute_project_card_rect(list_layout.list_viewport, card_idx, self.list_scroll_y);
+        let card_mid_y_dips = ((card_rect.top + card_rect.bottom) * 0.5).clamp(
+            list_layout.list_viewport.top + 8.0,
+            list_layout.list_viewport.bottom - 8.0,
         );
+        let vp_top_screen = self.window_rect.top
+            + ((list_layout.list_viewport.top + 8.0) * self.dpi_scale).round() as i32;
+        let vp_bottom_screen = self.window_rect.top
+            + ((list_layout.list_viewport.bottom - 8.0) * self.dpi_scale).round() as i32;
+        let fallback_y_screen =
+            self.window_rect.top + (card_mid_y_dips * self.dpi_scale).round() as i32;
+        let pointer_y_screen = self
+            .readme_last_pointer_y_screen
+            .unwrap_or(fallback_y_screen)
+            .clamp(vp_top_screen, vp_bottom_screen.max(vp_top_screen));
 
         let content = load_readme_preview(
             &proj_id,
@@ -372,19 +565,32 @@ impl AppState {
             self.prefs.readme_preview_lines,
         );
 
+        let was_visible = self.readme_visible;
         self.readme_content = Some(content);
-        self.readme_placement = Some(placement);
         self.readme_scroll_y = 0.0;
         self.readme_visible = true;
-        self.motion.start_readme_show();
-        self.sync_anim_timer();
+        self.cancel_readme_close_grace();
 
-        self.render_readme_windows();
-        unsafe {
-            let _ = ShowWindow(self.readme_hwnd, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(self.connector_hwnd, SW_SHOWNOACTIVATE);
+        if was_visible {
+            // Seamless content switch (e.g. instant 0ms preview gliding across cards)
+            if self.motion.readme_phase == ReadmePreviewAnimPhase::Hiding {
+                self.motion.start_readme_show();
+            }
+            self.update_readme_follow_target(pointer_y_screen, false);
+            self.sync_anim_timer();
+            self.render_readme_windows();
+        } else {
+            self.update_readme_follow_target(pointer_y_screen, true);
+            self.motion.start_readme_show();
+            self.sync_anim_timer();
+
+            self.render_readme_windows();
+            unsafe {
+                let _ = ShowWindow(self.readme_hwnd, SW_SHOWNOACTIVATE);
+                let _ = ShowWindow(self.connector_hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.sync_backdrop_blur();
         }
-        self.sync_backdrop_blur();
     }
 
     fn close_readme_preview(&mut self, immediate: bool) {
@@ -410,6 +616,8 @@ impl AppState {
         self.readme_visible = false;
         self.readme_content = None;
         self.readme_placement = None;
+        self.readme_last_pointer_y_screen = None;
+        self.readme_close_grace_active = false;
         self.readme_scroll_y = 0.0;
         self.readme_mouse_inside = false;
         self.readme_tracking_mouse = false;
@@ -535,9 +743,18 @@ impl AppState {
                         .is_some_and(|eid| detail.events.iter().any(|e| e.id == eid));
                     if !keep_selected || grew {
                         self.selected_event_id = detail.events.last().map(|e| e.id.clone());
+                        self.dag_inspector_scroll_y = 0.0;
                     }
-                    self.motion
-                        .set_status_index_immediate(status_index(detail.project.status));
+                    let target_st = status_index(detail.project.status);
+                    if !self.motion.status_pos.is_active()
+                        || (self.motion.status_pos.target_value() - target_st as f32).abs() > 0.01
+                    {
+                        if from_watcher {
+                            self.motion.set_status_index(target_st);
+                        } else {
+                            self.motion.set_status_index_immediate(target_st);
+                        }
+                    }
                     self.selected_project = Some(detail);
                     self.clamp_detail_scrolls();
                     if grew && self.timeline_mode == TimelineViewMode::BranchDag {
@@ -546,7 +763,10 @@ impl AppState {
                 }
                 Err(_) => {
                     self.selected_project = None;
+                    self.expanded_event_ids.clear();
+                    self.motion.clear_event_expand_tweens();
                     self.dag_layout = DagLayout::default();
+                    self.dag_inspector_scroll_y = 0.0;
                     self.selected_event_id = None;
                 }
             }
@@ -567,9 +787,12 @@ impl AppState {
                 self.motion
                     .set_status_index_immediate(status_index(detail.project.status));
                 self.selected_project = Some(detail);
+                self.expanded_event_ids.clear();
+                self.motion.clear_event_expand_tweens();
                 self.settings_open = false;
                 self.timeline_scroll_y = 0.0;
                 self.dag_scroll_y = 0.0;
+                self.dag_inspector_scroll_y = 0.0;
                 let (w_dips, h_dips) = self.drawer_dips();
                 let regions = compute_drawer_regions(w_dips, h_dips);
                 let dlayout = compute_detail_view_layout(regions.body);
@@ -614,6 +837,7 @@ impl AppState {
                     self.clamp_list_scroll();
                 }
                 self.motion.set_status_index(status_index(status));
+                self.sync_anim_timer();
                 self.show_toast(format!("✓ 状态已切换为「{}」", status_label(status)));
             }
             Err(err) => {
@@ -644,6 +868,8 @@ impl AppState {
             self.settings_scroll_y = 0.0;
             self.active_slider = None;
             self.drawer_hover = DrawerHoverTarget::None;
+            self.sync_settings_motion_immediate();
+            self.update_settings_slider_hover_motion();
             self.motion.start_page_transition(true);
             self.sync_anim_timer();
             self.sync_backdrop_blur();
@@ -656,9 +882,11 @@ impl AppState {
         self.settings_open = !self.settings_open;
         if self.settings_open {
             self.settings_scroll_y = 0.0;
+            self.sync_settings_motion_immediate();
         }
         self.active_slider = None;
         self.drawer_hover = DrawerHoverTarget::None;
+        self.update_settings_slider_hover_motion();
         self.motion.start_page_transition(self.settings_open);
         self.sync_anim_timer();
         self.render_current();
@@ -668,6 +896,8 @@ impl AppState {
         self.prefs.auto_collapse_on_outside_click = !self.prefs.auto_collapse_on_outside_click;
         self.persist_preferences();
         self.sync_outside_click_hook();
+        self.motion
+            .set_toggle_auto_collapse(self.prefs.auto_collapse_on_outside_click);
         let msg = if self.prefs.auto_collapse_on_outside_click {
             "✓ 已开启点击外部自动收起"
         } else {
@@ -687,8 +917,15 @@ impl AppState {
                 let next = ratio_to_opacity(ratio);
                 if (self.prefs.window_opacity - next).abs() > 1e-4 {
                     self.prefs.window_opacity = next;
+                    self.motion.set_slider_targets(
+                        opacity_to_ratio(self.prefs.window_opacity),
+                        self.prefs.backdrop_blur,
+                        readme_delay_ms_to_ratio(self.prefs.readme_preview_delay_ms),
+                        readme_lines_to_ratio(self.prefs.readme_preview_lines),
+                    );
                     self.sync_backdrop_blur();
                     self.schedule_prefs_save();
+                    self.sync_anim_timer();
                     self.render_current();
                 }
             }
@@ -697,8 +934,15 @@ impl AppState {
                 let next = UiPreferences::clamp_backdrop_blur(ratio);
                 if (self.prefs.backdrop_blur - next).abs() > 1e-4 {
                     self.prefs.backdrop_blur = next;
+                    self.motion.set_slider_targets(
+                        opacity_to_ratio(self.prefs.window_opacity),
+                        self.prefs.backdrop_blur,
+                        readme_delay_ms_to_ratio(self.prefs.readme_preview_delay_ms),
+                        readme_lines_to_ratio(self.prefs.readme_preview_lines),
+                    );
                     self.sync_backdrop_blur();
                     self.schedule_prefs_save();
+                    self.sync_anim_timer();
                     self.render_current();
                 }
             }
@@ -707,7 +951,14 @@ impl AppState {
                 let next = ratio_to_readme_delay_ms(ratio);
                 if self.prefs.readme_preview_delay_ms != next {
                     self.prefs.readme_preview_delay_ms = next;
+                    self.motion.set_slider_targets(
+                        opacity_to_ratio(self.prefs.window_opacity),
+                        self.prefs.backdrop_blur,
+                        readme_delay_ms_to_ratio(self.prefs.readme_preview_delay_ms),
+                        readme_lines_to_ratio(self.prefs.readme_preview_lines),
+                    );
                     self.schedule_prefs_save();
+                    self.sync_anim_timer();
                     self.render_current();
                 }
             }
@@ -716,7 +967,14 @@ impl AppState {
                 let next = ratio_to_readme_lines(ratio);
                 if self.prefs.readme_preview_lines != next {
                     self.prefs.readme_preview_lines = next;
+                    self.motion.set_slider_targets(
+                        opacity_to_ratio(self.prefs.window_opacity),
+                        self.prefs.backdrop_blur,
+                        readme_delay_ms_to_ratio(self.prefs.readme_preview_delay_ms),
+                        readme_lines_to_ratio(self.prefs.readme_preview_lines),
+                    );
                     self.schedule_prefs_save();
+                    self.sync_anim_timer();
                     self.render_current();
                 }
             }
@@ -733,6 +991,16 @@ impl AppState {
         self.prefs.readme_preview_lines = DEFAULT_README_PREVIEW_LINES;
         self.persist_preferences();
         self.refresh_reduced_motion();
+        self.motion.set_slider_targets(
+            opacity_to_ratio(self.prefs.window_opacity),
+            self.prefs.backdrop_blur,
+            readme_delay_ms_to_ratio(self.prefs.readme_preview_delay_ms),
+            readme_lines_to_ratio(self.prefs.readme_preview_lines),
+        );
+        self.motion
+            .set_toggle_auto_collapse(self.prefs.auto_collapse_on_outside_click);
+        self.motion
+            .set_toggle_reduced_motion(self.prefs.reduced_motion);
         self.sync_outside_click_hook();
         self.sync_backdrop_blur();
         self.show_toast("✓ 已恢复默认设置");
@@ -759,7 +1027,7 @@ impl AppState {
         let (w_dips, h_dips) = self.drawer_dips();
         let regions = compute_drawer_regions(w_dips, h_dips);
         let layout = compute_list_view_layout(regions.body);
-        let count = filter_projects(&self.projects, self.active_filter).len();
+        let count = self.visible_projects().len();
         let content_h = if count == 0 {
             0.0
         } else {
@@ -782,23 +1050,50 @@ impl AppState {
         let regions = compute_drawer_regions(w_dips, h_dips);
         let layout = compute_detail_view_layout(regions.body);
 
-        let ev_count = self
-            .selected_project
-            .as_ref()
-            .map(|d| d.events.len())
-            .unwrap_or(0);
-        let list_h = if ev_count == 0 {
-            0.0
+        let list_h = if let Some(ref detail) = self.selected_project {
+            let metrics = self.renderer.compute_vertical_timeline_metrics(
+                layout.timeline_viewport,
+                &detail.events,
+                &self.expanded_event_ids,
+                &self.motion,
+            );
+            let heights: Vec<f32> = metrics.iter().map(|m| m.card_height).collect();
+            let (_, total_h) = compute_variable_event_card_rects(
+                layout.timeline_viewport,
+                &heights,
+                self.timeline_scroll_y,
+            );
+            total_h
         } else {
-            (ev_count as f32) * (EVENT_CARD_HEIGHT + EVENT_CARD_GAP) - EVENT_CARD_GAP
+            0.0
         };
-        let max_v = (list_h - layout.timeline_viewport.height()).max(0.0);
-        self.timeline_scroll_y = self.timeline_scroll_y.clamp(0.0, max_v);
+        self.timeline_scroll_y = clamp_vertical_scroll(
+            self.timeline_scroll_y,
+            list_h,
+            layout.timeline_viewport.height(),
+        );
 
         let max_dx = (self.dag_layout.content_width - layout.dag_canvas.width()).max(0.0);
         let max_dy = (self.dag_layout.content_height - layout.dag_canvas.height()).max(0.0);
         self.dag_scroll_x = self.dag_scroll_x.clamp(0.0, max_dx);
         self.dag_scroll_y = self.dag_scroll_y.clamp(0.0, max_dy);
+
+        let summary_vp = compute_dag_inspector_summary_rect(layout.dag_inspector);
+        let insp_h = self
+            .selected_project
+            .as_ref()
+            .and_then(|detail| {
+                self.selected_event_index()
+                    .and_then(|idx| detail.events.get(idx))
+                    .or_else(|| detail.events.last())
+            })
+            .map(|ev| {
+                self.renderer
+                    .measure_body_text_height(&ev.summary, summary_vp.width())
+            })
+            .unwrap_or(0.0);
+        self.dag_inspector_scroll_y =
+            clamp_vertical_scroll(self.dag_inspector_scroll_y, insp_h, summary_vp.height());
     }
 
     fn layout_and_render(&mut self) {
@@ -853,7 +1148,7 @@ impl AppState {
     fn render_current(&self) {
         let palette = self.palette();
         let res = if self.expanded {
-            let filtered = filter_projects(&self.projects, self.active_filter);
+            let filtered = self.visible_projects();
             let view = if self.settings_open {
                 DrawerViewState::Settings {
                     active_slider: self.active_slider,
@@ -865,15 +1160,20 @@ impl AppState {
                         detail,
                         mode: self.timeline_mode,
                         timeline_scroll_y: self.timeline_scroll_y,
+                        expanded_event_ids: &self.expanded_event_ids,
                         dag: &self.dag_layout,
                         dag_scroll_x: self.dag_scroll_x,
                         dag_scroll_y: self.dag_scroll_y,
+                        dag_inspector_scroll_y: self.dag_inspector_scroll_y,
                         selected_event_index: self.selected_event_index(),
                     },
                     None => DrawerViewState::List {
                         filter: self.active_filter,
+                        sort_mode: self.prefs.project_sort_mode,
+                        sort_desc: self.prefs.project_sort_desc,
                         projects: &filtered,
                         scroll_y: self.list_scroll_y,
+                        drag: self.list_drag_active,
                     },
                 }
             };
@@ -920,6 +1220,7 @@ impl AppState {
         self.motion.set_pressed_card(None);
         self.dag_pointer_down = false;
         self.dag_dragging = false;
+        self.cancel_list_drag();
         self.active_slider = None;
         self.close_readme_preview(true);
         self.hide_snap_preview();
@@ -976,6 +1277,9 @@ impl AppState {
         self.prefs.reduced_motion = !self.prefs.reduced_motion;
         self.persist_preferences();
         self.refresh_reduced_motion();
+        self.motion
+            .set_toggle_reduced_motion(self.prefs.reduced_motion);
+        self.sync_anim_timer();
         self.render_current();
     }
 
@@ -984,6 +1288,15 @@ impl AppState {
         if set_autostart_enabled(next).is_ok() {
             self.prefs.autostart = next;
             self.persist_preferences();
+            self.motion.set_toggle_autostart(next);
+            let msg = if next {
+                "✓ 已开启开机自启"
+            } else {
+                "已关闭开机自启"
+            };
+            self.show_toast(msg);
+        } else {
+            self.show_toast("更新开机自启失败");
         }
     }
 
@@ -1089,6 +1402,9 @@ impl AppState {
                 if layout.btn_theme_dark.contains(pt) {
                     return DrawerHoverTarget::SettingsThemeDark;
                 }
+                if layout.btn_autostart.contains(pt) {
+                    return DrawerHoverTarget::SettingsAutostart;
+                }
                 if layout.btn_reduced_motion.contains(pt) {
                     return DrawerHoverTarget::SettingsReducedMotion;
                 }
@@ -1106,8 +1422,14 @@ impl AppState {
                     return DrawerHoverTarget::FilterTab(i);
                 }
             }
+            if layout.sort_mode_button.contains(pt) {
+                return DrawerHoverTarget::SortModeButton;
+            }
+            if layout.sort_dir_button.contains(pt) {
+                return DrawerHoverTarget::SortDirButton;
+            }
             if layout.list_viewport.contains(pt) {
-                let filtered = filter_projects(&self.projects, self.active_filter);
+                let filtered = self.visible_projects();
                 for i in 0..filtered.len() {
                     let card = compute_project_card_rect(layout.list_viewport, i, self.list_scroll_y);
                     if card.contains(pt) {
@@ -1155,6 +1477,30 @@ impl AppState {
                     return DrawerHoverTarget::ViewTab(i);
                 }
             }
+            if self.timeline_mode == TimelineViewMode::VerticalList
+                && layout.timeline_viewport.contains(pt)
+            {
+                if let Some(ref detail) = self.selected_project {
+                    let metrics = self.renderer.compute_vertical_timeline_metrics(
+                        layout.timeline_viewport,
+                        &detail.events,
+                        &self.expanded_event_ids,
+                        &self.motion,
+                    );
+                    let heights: Vec<f32> = metrics.iter().map(|m| m.card_height).collect();
+                    let (slots, _) = compute_variable_event_card_rects(
+                        layout.timeline_viewport,
+                        &heights,
+                        self.timeline_scroll_y,
+                    );
+                    for (metric, slot) in metrics.iter().zip(slots.iter()) {
+                        let card = RectF::new(slot.left + 22.0, slot.top, slot.right, slot.bottom);
+                        if card.contains(pt) {
+                            return DrawerHoverTarget::TimelineEventCard(metric.event_index);
+                        }
+                    }
+                }
+            }
             if self.timeline_mode == TimelineViewMode::BranchDag && layout.dag_canvas.contains(pt) {
                 let ox = layout.dag_canvas.left - self.dag_scroll_x;
                 let oy = layout.dag_canvas.top - self.dag_scroll_y;
@@ -1176,9 +1522,10 @@ impl AppState {
     }
 
     fn on_anim_tick(&mut self) {
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_anim_tick).as_secs_f32();
-        self.last_anim_tick = now;
+        if let Some(ref pacer) = self.frame_pacer {
+            pacer.mark_frame_consumed();
+        }
+        let dt = self.qpc_clock.tick_secs();
 
         let events = self.motion.tick(dt);
         if events.toast_expired {
@@ -1187,10 +1534,18 @@ impl AppState {
         if let Some(rect) = events.snap_rect_updated {
             self.window_rect = rect;
         }
+        if events.timeline_layout_updated {
+            self.clamp_detail_scrolls();
+        }
         if events.readme_hide_finished {
             self.hide_readme_windows_now();
-        } else if events.readme_needs_redraw {
-            self.render_readme_windows();
+        } else {
+            if events.readme_position_updated && self.readme_visible {
+                self.apply_animated_readme_placement();
+            }
+            if events.readme_needs_redraw {
+                self.render_readme_windows();
+            }
         }
         if events.collapse_finished {
             self.expanded = false;
@@ -1207,6 +1562,7 @@ impl AppState {
             || self.dragging
             || self.active_slider.is_some()
             || self.dag_pointer_down
+            || self.list_drag_active.is_some()
             || self.motion.drawer_phase == DrawerAnimPhase::Collapsing
         {
             return;
@@ -1240,6 +1596,32 @@ impl AppState {
                 return;
             }
 
+            if self.list_drag_active.is_some() {
+                let (w_dips, h_dips) = self.drawer_dips();
+                let regions = compute_drawer_regions(w_dips, h_dips);
+                let vp = compute_list_view_layout(regions.body).list_viewport;
+                let count = self.visible_projects().len();
+                let insert_idx = compute_drag_insert_index(vp, count, self.list_scroll_y, pt.y);
+                if let Some(ref mut d) = self.list_drag_active {
+                    d.current_y_dips = pt.y;
+                    d.insert_idx = insert_idx;
+                }
+                self.update_list_drag_scroll_timer();
+                self.render_current();
+                return;
+            }
+
+            if let Some((_, start_pt, _)) = self.list_drag_candidate {
+                let dist_x = (pt.x - start_pt.x).abs();
+                let dist_y = (pt.y - start_pt.y).abs();
+                if dist_x > 8.0 || dist_y > 8.0 {
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, LIST_DRAG_HOLD_TIMER_ID);
+                    }
+                    self.list_drag_candidate = None;
+                }
+            }
+
             if self.dag_pointer_down {
                 let dx = pt.x - self.dag_drag_start.x;
                 let dy = pt.y - self.dag_drag_start.y;
@@ -1255,6 +1637,7 @@ impl AppState {
                 return;
             }
 
+            let pointer_y_screen = self.window_rect.top + client_y;
             let next_hover = self.drawer_hit_test(pt);
             if next_hover != self.drawer_hover {
                 self.drawer_hover = next_hover;
@@ -1265,10 +1648,13 @@ impl AppState {
                     _ => None,
                 };
                 self.motion.set_hovered_card(hovered_card);
+                if self.settings_open {
+                    self.update_settings_slider_hover_motion();
+                }
 
                 if !self.settings_open && self.selected_project.is_none() {
                     if let Some(card_idx) = hovered_card {
-                        self.arm_readme_hover_for_card(card_idx);
+                        self.arm_readme_hover_for_card(card_idx, pointer_y_screen);
                     } else {
                         self.cancel_readme_hover_timer();
                         if self.readme_visible && !self.readme_mouse_inside {
@@ -1281,6 +1667,26 @@ impl AppState {
 
                 self.sync_anim_timer();
                 self.render_current();
+            } else if !self.settings_open && self.selected_project.is_none() {
+                if let DrawerHoverTarget::ProjectCard(card_idx) = next_hover {
+                    self.readme_last_pointer_y_screen = Some(pointer_y_screen);
+                    if !self.readme_visible {
+                        if self.prefs.readme_preview_delay_ms == 0
+                            && !self.is_readme_trigger_suppressed()
+                        {
+                            self.arm_readme_hover_for_card(card_idx, pointer_y_screen);
+                        }
+                    } else if !self.is_readme_position_locked() {
+                        self.update_readme_follow_target(pointer_y_screen, false);
+                        self.sync_anim_timer();
+                        if self.motion.reduced_motion
+                            || (!self.motion.readme_card_top.is_active()
+                                && !self.motion.readme_drawer_anchor_y.is_active())
+                        {
+                            self.render_readme_windows();
+                        }
+                    }
+                }
             }
             return;
         }
@@ -1340,6 +1746,9 @@ impl AppState {
                 self.motion.set_sigil_hovered(false);
                 self.motion.set_hovered_card(None);
                 self.motion.set_pressed_card(None);
+                if self.settings_open {
+                    self.update_settings_slider_hover_motion();
+                }
                 self.sync_anim_timer();
                 self.render_current();
             }
@@ -1354,6 +1763,9 @@ impl AppState {
     fn on_readme_mouse_move(&mut self) {
         self.readme_mouse_inside = true;
         self.cancel_readme_close_grace();
+        // Anti-chase lock: keep popover & connector anchored while pointer is inside README window
+        self.motion.freeze_readme_position();
+        self.sync_anim_timer();
         if !self.readme_tracking_mouse {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1420,15 +1832,33 @@ impl AppState {
                 self.render_current();
             }
             TimelineViewMode::BranchDag => {
-                if horizontal {
-                    self.dag_scroll_x += delta * step;
-                } else if shift {
-                    self.dag_scroll_y -= delta * step;
+                let mut cursor = POINT::default();
+                let over_inspector = unsafe { GetCursorPos(&mut cursor).is_ok() } && {
+                    let pt = PointF {
+                        x: (cursor.x - self.window_rect.left) as f32 / self.dpi_scale,
+                        y: (cursor.y - self.window_rect.top) as f32 / self.dpi_scale,
+                    };
+                    let (w_dips, h_dips) = self.drawer_dips();
+                    let regions = compute_drawer_regions(w_dips, h_dips);
+                    let dlayout = compute_detail_view_layout(regions.body);
+                    dlayout.dag_inspector.contains(pt)
+                };
+
+                if over_inspector && !horizontal {
+                    self.dag_inspector_scroll_y -= delta * 32.0;
+                    self.clamp_detail_scrolls();
+                    self.render_current();
                 } else {
-                    self.dag_scroll_x -= delta * step;
+                    if horizontal {
+                        self.dag_scroll_x += delta * step;
+                    } else if shift {
+                        self.dag_scroll_y -= delta * step;
+                    } else {
+                        self.dag_scroll_x -= delta * step;
+                    }
+                    self.clamp_detail_scrolls();
+                    self.render_current();
                 }
-                self.clamp_detail_scrolls();
-                self.render_current();
             }
         }
     }
@@ -1447,6 +1877,7 @@ impl AppState {
                 };
                 if let Some(slider) = hit_slider {
                     self.active_slider = Some(slider);
+                    self.update_settings_slider_hover_motion();
                     unsafe {
                         SetCapture(self.hwnd);
                     }
@@ -1458,6 +1889,23 @@ impl AppState {
             if self.selected_project.is_none() {
                 if let DrawerHoverTarget::ProjectCard(idx) = self.drawer_hit_test(pt) {
                     self.motion.set_pressed_card(Some(idx));
+                    let count = self.visible_projects().len();
+                    if count >= 2 {
+                        let (w_dips, h_dips) = self.drawer_dips();
+                        let regions = compute_drawer_regions(w_dips, h_dips);
+                        let vp = compute_list_view_layout(regions.body).list_viewport;
+                        let card = compute_project_card_rect(vp, idx, self.list_scroll_y);
+                        let grab_offset = (pt.y - card.top).clamp(0.0, PROJECT_CARD_HEIGHT);
+                        self.list_drag_candidate = Some((idx, pt, grab_offset));
+                        unsafe {
+                            SetTimer(
+                                self.hwnd,
+                                LIST_DRAG_HOLD_TIMER_ID,
+                                LIST_DRAG_HOLD_MS,
+                                None,
+                            );
+                        }
+                    }
                     self.sync_anim_timer();
                     self.render_current();
                 }
@@ -1498,8 +1946,61 @@ impl AppState {
                 unsafe {
                     let _ = ReleaseCapture();
                 }
+                self.update_settings_slider_hover_motion();
                 self.schedule_prefs_save();
+                self.sync_anim_timer();
                 self.render_current();
+                return;
+            }
+
+            // Cancel any pending hold timer before handling normal click
+            unsafe {
+                let _ = KillTimer(self.hwnd, LIST_DRAG_HOLD_TIMER_ID);
+            }
+            self.list_drag_candidate = None;
+
+            if let Some(drag) = self.list_drag_active.take() {
+                if self.list_drag_scroll_timer {
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, LIST_DRAG_SCROLL_TIMER_ID);
+                    }
+                    self.list_drag_scroll_timer = false;
+                }
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                self.list_drag_just_finished = true;
+                self.last_list_drag_drop = Some(Instant::now());
+
+                let all_sorted_ids: Vec<String> = filter_and_sort_projects(
+                    &self.projects,
+                    ProjectFilter::All,
+                    self.prefs.project_sort_mode,
+                    self.prefs.project_sort_desc,
+                    &self.prefs.custom_project_order,
+                )
+                .into_iter()
+                .map(|p| p.project.id.clone())
+                .collect();
+                let visible_ids: Vec<String> = self
+                    .visible_projects()
+                    .into_iter()
+                    .map(|p| p.project.id.clone())
+                    .collect();
+
+                if let Some(new_order) = apply_filtered_reorder(
+                    &all_sorted_ids,
+                    &visible_ids,
+                    drag.from_idx,
+                    drag.insert_idx,
+                ) {
+                    self.prefs.project_sort_mode = ProjectSortMode::Custom;
+                    self.prefs.custom_project_order = new_order;
+                    self.persist_preferences();
+                    self.show_toast("✓ 已保存自定义顺序");
+                } else {
+                    self.render_current();
+                }
                 return;
             }
 
@@ -1533,6 +2034,7 @@ impl AppState {
                 }
                 DrawerHoverTarget::SettingsThemeLight => self.set_theme(ThemeMode::Light),
                 DrawerHoverTarget::SettingsThemeDark => self.set_theme(ThemeMode::Dark),
+                DrawerHoverTarget::SettingsAutostart => self.toggle_autostart(),
                 DrawerHoverTarget::SettingsReducedMotion => self.toggle_reduced_motion(),
                 DrawerHoverTarget::SettingsResetDefaults => self.reset_appearance_defaults(),
                 DrawerHoverTarget::OpacitySlider
@@ -1549,8 +2051,35 @@ impl AppState {
                         self.render_current();
                     }
                 }
+                DrawerHoverTarget::SortModeButton => {
+                    let (next_mode, default_desc) =
+                        next_project_sort_mode(self.prefs.project_sort_mode);
+                    self.prefs.project_sort_mode = next_mode;
+                    self.prefs.project_sort_desc = default_desc;
+                    self.list_scroll_y = 0.0;
+                    self.persist_preferences();
+                    self.show_toast(format!(
+                        "排序：{}",
+                        project_sort_mode_label(next_mode)
+                    ));
+                }
+                DrawerHoverTarget::SortDirButton => {
+                    if self.prefs.project_sort_mode != ProjectSortMode::Custom {
+                        self.prefs.project_sort_desc = !self.prefs.project_sort_desc;
+                        self.list_scroll_y = 0.0;
+                        self.persist_preferences();
+                        self.render_current();
+                    } else {
+                        self.show_toast("自定义模式请长按卡片拖拽排序");
+                    }
+                }
                 DrawerHoverTarget::ProjectCard(i) => {
-                    let target_id = filter_projects(&self.projects, self.active_filter)
+                    if self.list_drag_just_finished {
+                        self.list_drag_just_finished = false;
+                        return;
+                    }
+                    let target_id = self
+                        .visible_projects()
                         .get(i)
                         .map(|p| p.project.id.clone());
                     if let Some(id) = target_id {
@@ -1560,7 +2089,10 @@ impl AppState {
                 DrawerHoverTarget::BackButton => {
                     self.selected_project = None;
                     self.selected_event_id = None;
+                    self.expanded_event_ids.clear();
+                    self.motion.clear_event_expand_tweens();
                     self.dag_layout = DagLayout::default();
+                    self.dag_inspector_scroll_y = 0.0;
                     self.drawer_hover = DrawerHoverTarget::None;
                     self.motion.start_page_transition(false);
                     self.sync_anim_timer();
@@ -1609,10 +2141,28 @@ impl AppState {
                         }
                     }
                 }
+                DrawerHoverTarget::TimelineEventCard(ev_idx) => {
+                    let event_id = self
+                        .selected_project
+                        .as_ref()
+                        .and_then(|d| d.events.get(ev_idx))
+                        .map(|ev| ev.id.clone());
+                    if let Some(id) = event_id {
+                        let now_expanded = toggle_expanded_event(&mut self.expanded_event_ids, &id);
+                        self.motion.set_event_expanded(&id, now_expanded);
+                        self.clamp_detail_scrolls();
+                        self.sync_anim_timer();
+                        self.render_current();
+                    }
+                }
                 DrawerHoverTarget::DagNode(ev_idx) => {
                     if let Some(ref detail) = self.selected_project {
                         if let Some(ev) = detail.events.get(ev_idx) {
-                            self.selected_event_id = Some(ev.id.clone());
+                            if self.selected_event_id.as_deref() != Some(ev.id.as_str()) {
+                                self.selected_event_id = Some(ev.id.clone());
+                                self.dag_inspector_scroll_y = 0.0;
+                                self.clamp_detail_scrolls();
+                            }
                             self.render_current();
                         }
                     }
@@ -1825,6 +2375,8 @@ fn run_inner(service: SeedLineService, start_expanded: bool) -> seedline_core::R
         })?;
 
         let tray = TrayIcon::new(hwnd).ok();
+        let initial_hz = monitor_refresh_rate_hz_for_window(hwnd);
+        let frame_pacer = Some(FramePacer::new(hwnd, initial_hz));
 
         let mut app = Box::new(AppState {
             service,
@@ -1840,8 +2392,10 @@ fn run_inner(service: SeedLineService, start_expanded: bool) -> seedline_core::R
             prefs,
             prefs_save_pending: false,
             motion: MotionEngine::new(initial_reduced, start_expanded),
-            anim_timer_running: false,
-            last_anim_tick: Instant::now(),
+            frame_pacer,
+            anim_running: false,
+            qpc_clock: QpcClock::new(),
+            refresh_rate_hz: initial_hz,
             expanded: start_expanded,
             settings_open: false,
             settings_scroll_y: 0.0,
@@ -1860,15 +2414,19 @@ fn run_inner(service: SeedLineService, start_expanded: bool) -> seedline_core::R
             selected_project: None,
             timeline_mode: TimelineViewMode::VerticalList,
             timeline_scroll_y: 0.0,
+            expanded_event_ids: HashSet::new(),
             dag_layout: DagLayout::default(),
             dag_scroll_x: 0.0,
             dag_scroll_y: 0.0,
+            dag_inspector_scroll_y: 0.0,
             selected_event_id: None,
             toast_message: None,
             readme_hover_project_id: None,
             readme_hover_card_idx: None,
             readme_content: None,
             readme_placement: None,
+            readme_last_pointer_y_screen: None,
+            readme_close_grace_active: false,
             readme_scroll_y: 0.0,
             readme_mouse_inside: false,
             readme_tracking_mouse: false,
@@ -1881,8 +2439,14 @@ fn run_inner(service: SeedLineService, start_expanded: bool) -> seedline_core::R
             dag_dragging: false,
             dag_drag_start: PointF { x: 0.0, y: 0.0 },
             dag_drag_origin_scroll: (0.0, 0.0),
+            list_drag_candidate: None,
+            list_drag_active: None,
+            list_drag_scroll_timer: false,
+            list_drag_just_finished: false,
+            last_list_drag_drop: None,
         });
 
+        app.sync_settings_motion_immediate();
         app.reload_data(false);
         let initial_dirs = app.collect_watch_dirs();
         app.watcher = FileWatcher::start(hwnd, initial_dirs).ok();
@@ -1960,10 +2524,16 @@ unsafe extern "system" fn main_wnd_proc(
                     .selected_project
                     .as_ref()
                     .is_some_and(|d| d.project.github_url.is_none());
-            let use_hand = !state.expanded
+            let cursor_id = if state.list_drag_active.is_some() {
+                IDC_SIZENS
+            } else if !state.expanded
                 || state.active_slider.is_some()
-                || (state.drawer_hover != DrawerHoverTarget::None && !unlinked_gh_btn);
-            let cursor_id = if use_hand { IDC_HAND } else { IDC_ARROW };
+                || (state.drawer_hover != DrawerHoverTarget::None && !unlinked_gh_btn)
+            {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
             if let Ok(cursor) = LoadCursorW(None, cursor_id) {
                 SetCursor(cursor);
             }
@@ -1971,14 +2541,19 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_KEYDOWN => {
             if wparam.0 == VK_ESCAPE.0 as usize && state.expanded {
-                if state.readme_visible {
+                if state.list_drag_active.is_some() {
+                    state.cancel_list_drag();
+                } else if state.readme_visible {
                     state.close_readme_preview(false);
                 } else if state.settings_open {
                     state.toggle_settings_panel();
                 } else if state.selected_project.is_some() {
                     state.selected_project = None;
                     state.selected_event_id = None;
+                    state.expanded_event_ids.clear();
+                    state.motion.clear_event_expand_tweens();
                     state.dag_layout = DagLayout::default();
+                    state.dag_inspector_scroll_y = 0.0;
                     state.motion.start_page_transition(false);
                     state.sync_anim_timer();
                     state.render_current();
@@ -1991,7 +2566,12 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_DPICHANGED => {
             state.close_readme_preview(true);
+            state.refresh_monitor_rate();
             state.layout_and_render();
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            state.refresh_monitor_rate();
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -2010,15 +2590,83 @@ unsafe extern "system" fn main_wnd_proc(
             state.on_outside_click(x, y);
             LRESULT(0)
         }
+        WM_ANIM_FRAME => {
+            state.on_anim_tick();
+            LRESULT(0)
+        }
         WM_TIMER => {
-            if wparam.0 == ANIM_TIMER_ID {
-                state.on_anim_tick();
-            } else if wparam.0 == FULLSCREEN_TIMER_ID {
+            if wparam.0 == FULLSCREEN_TIMER_ID {
                 state.update_fullscreen_visibility();
             } else if wparam.0 == PREFS_SAVE_TIMER_ID {
                 state.flush_prefs_save();
             } else if wparam.0 == README_HOVER_TIMER_ID {
                 state.open_readme_preview_for_hovered_card();
+            } else if wparam.0 == LIST_DRAG_HOLD_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(hwnd, LIST_DRAG_HOLD_TIMER_ID);
+                }
+                if state.expanded && !state.settings_open && state.selected_project.is_none() {
+                    if let Some((from_idx, start_pt, grab_offset)) =
+                        state.list_drag_candidate.take()
+                    {
+                        let count = state.visible_projects().len();
+                        if from_idx < count && count >= 2 {
+                            state.close_readme_preview(true);
+                            let (w_dips, h_dips) = state.drawer_dips();
+                            let regions = compute_drawer_regions(w_dips, h_dips);
+                            let vp = compute_list_view_layout(regions.body).list_viewport;
+                            let insert_idx = compute_drag_insert_index(
+                                vp,
+                                count,
+                                state.list_scroll_y,
+                                start_pt.y,
+                            );
+                            state.list_drag_active = Some(ListDragRenderState {
+                                from_idx,
+                                insert_idx,
+                                current_y_dips: start_pt.y,
+                                grab_offset_y_dips: grab_offset,
+                            });
+                            unsafe {
+                                SetCapture(state.hwnd);
+                            }
+                            state.update_list_drag_scroll_timer();
+                            state.render_current();
+                        }
+                    }
+                }
+            } else if wparam.0 == LIST_DRAG_SCROLL_TIMER_ID {
+                if let Some(d) = state.list_drag_active {
+                    let (w_dips, h_dips) = state.drawer_dips();
+                    let regions = compute_drawer_regions(w_dips, h_dips);
+                    let vp = compute_list_view_layout(regions.body).list_viewport;
+                    let delta: f32 = if d.current_y_dips < vp.top + 36.0 {
+                        -8.0
+                    } else if d.current_y_dips > vp.bottom - 36.0 {
+                        8.0
+                    } else {
+                        0.0
+                    };
+                    if delta.abs() > 0.0 {
+                        let prev = state.list_scroll_y;
+                        state.list_scroll_y += delta;
+                        state.clamp_list_scroll();
+                        if (state.list_scroll_y - prev).abs() > 0.01 {
+                            let count = state.visible_projects().len();
+                            if let Some(ref mut d2) = state.list_drag_active {
+                                d2.insert_idx = compute_drag_insert_index(
+                                    vp,
+                                    count,
+                                    state.list_scroll_y,
+                                    d2.current_y_dips,
+                                );
+                            }
+                            state.render_current();
+                        }
+                    }
+                } else {
+                    state.update_list_drag_scroll_timer();
+                }
             } else if wparam.0 == README_CLOSE_GRACE_TIMER_ID {
                 state.cancel_readme_close_grace();
                 let on_same_card = matches!(state.drawer_hover, DrawerHoverTarget::ProjectCard(_))
@@ -2067,10 +2715,10 @@ unsafe extern "system" fn main_wnd_proc(
             let _ = KillTimer(hwnd, FULLSCREEN_TIMER_ID);
             let _ = KillTimer(hwnd, README_HOVER_TIMER_ID);
             let _ = KillTimer(hwnd, README_CLOSE_GRACE_TIMER_ID);
-            if state.anim_timer_running {
-                let _ = KillTimer(hwnd, ANIM_TIMER_ID);
-                state.anim_timer_running = false;
-            }
+            let _ = KillTimer(hwnd, LIST_DRAG_HOLD_TIMER_ID);
+            let _ = KillTimer(hwnd, LIST_DRAG_SCROLL_TIMER_ID);
+            state.anim_running = false;
+            state.frame_pacer = None;
             state.watcher = None;
             state.tray = None;
             if !state.readme_hwnd.0.is_null() {

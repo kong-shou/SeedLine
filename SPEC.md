@@ -124,3 +124,68 @@ Single core library powering three thin interfaces:
 - **M2 — MCP Server & Universal Skill**: `seedline mcp` stdio server + `gh` wrapper (`--private` default) + `skills/seedline/SKILL.md` + `AGENTS_SNIPPET.md`.
 - **M3 — Native Win32 + Direct2D Edge Bar & Drawer UI**: Collapsed thin pill bar, dock/snap, tray icon, fullscreen auto-hide, Nahida dual themes, Four-Leaf Sigil, background vine layer, project list + detail views, vertical timeline + horizontal branching DAG graph, live file watching, quick actions.
 - **M4 — Motion & Polish**: Implement all animations from `DESIGN.md` with on-demand 60fps driver (0% idle CPU), reduced-motion toggle, DPI verification, release build & final smoke test.
+
+## 7. M9 Specification — README Hover Preview Mouse-Y Follow, Curved Bezier Connector & 0ms Delay Floor
+
+1. **Mouse-Y Linked README Preview Positioning & True S-Curve Bezier Connector**
+   - **Root Cause**: Previously, the card-side anchor and README-side anchor shared the same vertical Y coordinate (`y1 == y2`) across a narrow gap, causing the cubic Bezier connector in `connector_hwnd` to degenerate into a flat horizontal straight line.
+   - **Mouse-Y Follow**: While hovering/moving over project cards in the drawer, read the pointer's vertical coordinate (Y) to dynamically compute the README preview popover's vertical target position (using smooth parallax/damping follow, strictly clamped within the active monitor work area).
+   - **Natural S-Curve Geometry**: Widen the horizontal gap between the drawer and the README preview popover slightly (around `24–32 DIP`) and ensure a natural vertical height offset between the two anchors (e.g., card-side anchor tracks the hovered card center or pointer Y while the README-side anchor is anchored to the README popover's vertical midpoint or parallax-offset point) so moving vertically across cards produces a clear, graceful S-shaped cubic Bezier curve rather than a straight line.
+   - **Anti-Chase Position Lock**: When the pointer leaves the drawer toward the README preview popover (during the transit grace period) or is inside the README preview popover (e.g., `Ctrl + Mouse Wheel` scrolling), lock the README popover's vertical position and connector endpoints so the window never drifts away as the user moves into it.
+   - **Bounds, DPI & Motion**: Dynamically size `connector_hwnd` to enclose both anchors, the full Bezier curve arc, and endpoint dots with generous padding (no clipping). Preserve left/right dock-edge auto-flipping, multi-monitor clamping, and DPI scaling. Drive smooth Y transitions through the existing on-demand 60fps animation timer (0% idle CPU once settled) and snap immediately when `reduced_motion` or OS reduced-motion is enabled.
+
+2. **README Hover Delay Floor Lowered to `0ms` (Instant Preview)**
+   - **`seedline-core`**: Lower `UiPreferences::readme_preview_delay_ms` valid range from `500..=8000` to `0..=8000` (keep default `3000`, fully backward-compatible with existing `registry.json`).
+   - **Settings UI**: Update the "README 悬停延迟" slider range to `0.0s – 8.0s` (display `0.0s` or `0.0s (即时)` at `0`, allowing smooth dragging all the way to `0`).
+   - **Instant Trigger (`app.rs`)**: When `readme_preview_delay_ms == 0`, hovering a project card opens the README preview immediately without waiting for a minimum timer interval, while still suppressing triggers during long-press drag-to-reorder, immediately after a drop, or while collapsing the drawer.
+
+3. **Verification & Delivery**
+   - Add/update unit tests covering `readme_preview_delay_ms == 0` persistence/clamping, mouse-Y README vertical positioning & monitor clamping, non-degenerate Bezier anchor offset, and left/right dock flipping.
+   - `cargo test` passes all tests with 0 warnings.
+   - `cargo build --release` succeeds with 0 warnings (rotate any locked existing `target\release\seedline.exe` to `seedline.prev.exe` before linking if needed).
+   - Append one concise immutable timeline node via `target\release\seedline.exe event add seedline --type feat --summary "<one concise sentence>" --harness "Gemini Web" --session "SeedLine M9"`.
+   - Append a structured `M9` entry to `DELIVERY.md` and keep the chat reply brief.
+
+## 8. M9.1 Specification — Swap Movable Anchor Endpoint (Pin Main-Window Card Anchor, Move README Child-Window Endpoint with Mouse)
+
+1. **Fix Endpoint Assignment**
+   - **Main Window (Drawer / Card) Endpoint — FIXED**: Pin the drawer-side Bezier endpoint to the hovered project card's vertical center (`card_center_y`, clamped safely within the drawer viewport), NOT following raw mouse Y. When hovering a card, the green/gold dot on the main drawer edge stays anchored to that card's center.
+   - **Child Window (README Preview Popover) Endpoint — MOVES WITH MOUSE**: Move the README child window's vertical position (`readme_card_top`) AND/OR its README-side connector endpoint (`readme_anchor_y`) according to the mouse's vertical position (Y) (e.g., `readme_card_top` follows mouse Y with parallax/offset and `readme_anchor_y` tracks the child window's midpoint or mouse-linked vertical target clamped within the child window's safe vertical range, creating a clear height difference against the fixed `card_center_y` whenever the pointer moves).
+   - **Anti-Chase Lock**: Keep `freeze_readme_position()` active during transit grace and while the pointer is inside the README child window so the child window and its endpoint stay locked while the user moves into it or scrolls it.
+   - **Tests & Build**: Update `seedline-ui` layout/animation unit tests to verify the drawer-side anchor remains pinned to `card_center_y` while the README child window / README-side endpoint moves with mouse Y; run `cargo test` (0 warnings), `cargo build --release` (0 warnings, rotate locked `seedline.exe` to `seedline.prev.exe` if needed), append an immutable `fix` node via `target\release\seedline.exe event add seedline`, and append a concise `M9.1` entry to `DELIVERY.md`.
+
+## 9. M9.2 Specification — Restore M9 Endpoint & Parallax Behavior
+
+1. **Restore M9 Behavior**
+   - Revert the M9.1 endpoint swap in `crates/seedline-ui/src/{layout.rs,anim.rs,app.rs}` so it matches M9's exact visual feel:
+     - Drawer-side Bezier anchor (`drawer_anchor_y`) tracks pointer Y smoothly (using `MotionEngine::readme_drawer_anchor_y`).
+     - README child window vertical position (`readme_card_top`) uses M9's gentle parallax (`README_PARALLAX_FACTOR = 0.40`) clamped inside the active monitor work area, and the README-side Bezier anchor is pinned at the README child window's vertical midpoint (`card_rect.top + card_height / 2.0`).
+     - Keep M9's `0ms` delay floor, `freeze_readme_position()` anti-chase lock, and on-demand 60fps / `reduced_motion` behavior intact.
+   - Update unit tests in `crates/seedline-ui/src/{layout.rs,anim.rs}` to match M9's behavior (`cargo test` 0 warnings), run `cargo build --release` (0 warnings, rotate locked `seedline.exe` to `seedline.prev.exe` if needed), append an immutable `opt` node via `target\release\seedline.exe event add seedline`, and append a concise `M9.2` entry to `DELIVERY.md`.
+
+## 10. M10 Specification — Smooth Animations for Status Switcher, Timeline Card Expand/Collapse & Unlocked High-Refresh Frame Driver
+
+1. **Smooth Animation for the 3-Option Status Control (`维护中` / `已暂停` / `已归档`) & Settings Controls**
+   - Inspect `MotionEngine::status_pos` and the rendering/click handling for the `维护中` / `已暂停` / `已归档` segmented control in `crates/seedline-ui/src/{anim.rs,renderer.rs,app.rs}`:
+     - Ensure clicking any of the 3 options smoothly animates the sliding pill position, border/fill highlight, and active/inactive text color blend (`180ms`–`220ms` ease-out) rather than snapping when reloading project state or re-rendering.
+     - Also ensure Settings panel toggle switches (`开机自启`, `减弱动画`, `点击外部自动收起`) and slider thumbs/tracks animate smoothly on state change (sliding thumb + track color interpolation) rather than jumping between `0.0` and `1.0`.
+   - Keep `reduced_motion` / OS reduced-motion snapping instant when enabled.
+
+2. **Smooth Expand & Collapse Animation for Vertical Timeline Event Cards (`展开` / `收起`)**
+   - Currently, clicking a vertical timeline card in `竖排清单` snaps its height immediately between collapsed (`82.0` DIP) and expanded height.
+   - Add per-card animated height / reveal progress in `MotionEngine` + `layout.rs` + `renderer.rs` + `app.rs` (`180ms`–`220ms` ease-out):
+     - Smoothly interpolate each card's rendered height between collapsed height and full expanded height on both `展开` and `收起`, pushing subsequent cards smoothly downward/upward in real time.
+     - Clip card content cleanly to the animated card bounds and fade/reveal the expanded metadata (`format_expanded_event_meta`) smoothly during expansion/collapse, while keeping scroll clamping (`clamp_vertical_scroll`) synchronized with the animated total timeline height.
+     - Respect `reduced_motion` (instant toggle when enabled).
+
+3. **Unlock Frame Rate Cap (Adaptive High-Refresh Driver, Still 0% Idle CPU)**
+   - Currently `app.rs` caps animations with a hardcoded `16ms` (`~60fps`) `WM_TIMER`.
+   - Unlock the frame-rate cap so animations run smoothly up to the active monitor's native refresh rate (e.g., `120Hz`, `144Hz`, `165Hz`, `240Hz`, queried via `EnumDisplaySettingsW` / `ENUM_CURRENT_SETTINGS` `dmDisplayFrequency`, clamped sensibly e.g. `60..=240` Hz, or `DwmGetCompositionTimingInfo` / high-resolution `QueryPerformanceCounter` delta-time):
+     - Use high-precision frame pacing (e.g. `timeBeginPeriod(1)` scoped strictly while an animation is active and `timeEndPeriod(1)` immediately when all animations settle, paired with a high-frequency timer or dedicated vsync/waitable-timer wakeup posting a frame tick) so Windows actually delivers `>60fps` frames instead of stalling at the default `15.6ms` system timer tick.
+     - **Zero Idle Overhead**: When `MotionEngine` reaches rest (no active animations), stop the frame driver and release `timeEndPeriod(1)` immediately so idle CPU usage remains **0%**.
+     - Ensure all tweens/smooth-follows use real `QueryPerformanceCounter` elapsed `dt` so animation durations and damping feel identical across 60Hz, 120Hz, 144Hz, and 240Hz displays.
+
+4. **Verification & Delivery**
+   - Add/update unit tests in `seedline-ui` covering animated card expand/collapse height interpolation, segmented status / toggle animation convergence, and refresh-rate / frame-interval calculation (`60Hz` / `120Hz` / `144Hz` / `240Hz` clamping & fallback).
+   - Run `cargo test` (all tests pass, 0 warnings) and `cargo build --release` (0 warnings; rotate locked `seedline.exe` to `seedline.prev.exe` if needed).
+   - Append one immutable node via `target\release\seedline.exe event add seedline --type feat --summary "<one concise sentence>" --harness "Gemini Web" --session "SeedLine M10"` and append a structured `M10` entry to `DELIVERY.md`. Keep the chat reply brief.

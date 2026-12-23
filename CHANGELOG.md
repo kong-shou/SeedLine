@@ -2,6 +2,31 @@
 
 All notable changes to **SeedLine** are documented in this file.
 
+## [1.1.0] - 2026-12-23
+
+Feature and polish release covering milestones **M7–M10**: project sorting & drag reordering, long-text timeline ergonomics, mouse-parallax README hover previews, smooth control/card animations, and native 60–240Hz high-refresh frame pacing (0% idle CPU).
+
+### Timeline Long-Text Ergonomics (M7)
+- **Scrollable DAG Bottom Inspector**: Added vertical mouse-wheel scrolling and a subtle scrollbar to the horizontal branching DAG bottom inspector card so long event summaries and metadata remain fully readable without clipping.
+- **Expandable Vertical Timeline Cards**: Vertical timeline event cards now support click-to-expand / click-to-collapse to reveal full multi-line summaries and complete metadata (branch, harness, session, commit hash, tag, reference node).
+
+### Project Sorting & Drag Reorder (M8)
+- **Multi-Mode Project Sorting**: Added persistent project list sorting modes (`最近更新`, `最新创建`, `名称`, `节点数`, and `自定义`) stored in `UiPreferences` (`registry.json`).
+- **Long-Press Drag Reorder**: Hold a project card for `260ms` to enter drag-to-reorder mode with a floating dragged card, antique-gold insertion indicator line, automatic edge scrolling, and instant persistence to custom order.
+
+### README Side Preview Parallax & Instant Delay (M9–M9.2)
+- **Mouse-Y Parallax Follow & S-Curve Connector**: The hover `README.md` side popover now glides smoothly with pointer Y (`0.40` parallax clamped to the active monitor work area) while keeping the README-side Bezier anchor centered on the child popover and tracking the drawer-side anchor for a natural S-curve.
+- **Anti-Chase Position Lock**: Automatically freezes popover position during transit grace and while the cursor is inside the preview window so moving into the popover never feels like chasing it.
+- **0ms Instant Preview Floor**: Lowered the README hover delay minimum from `500ms` to `0ms` (`0–8000ms`) for zero-wait side previews.
+
+### Smooth Controls, Animated Card Transitions & High-Refresh Engine (M10)
+- **Silky Status Switcher & Settings Controls**: Fixed `FileWatcher`-triggered reload snaps on the 3-way project status pill, added animated sliding pill toggle switches (`点击外部自动收起` / `开机自启` / `减弱动画`), and added damped slider transitions with hover/drag emphasis rings.
+- **Smooth Vertical Card Expand/Collapse**: Added `200ms` ease-out height interpolation, Direct2D axis-aligned clipping, and progressive metadata/footer cross-fading when expanding or collapsing vertical timeline cards.
+- **Adaptive 60–240Hz Native Refresh Driver**: Replaced the fixed `16ms` `WM_TIMER` with an on-demand `FramePacer` + `QpcClock` (`QueryPerformanceCounter`) synced to the active monitor's native refresh rate (`60–240Hz`, live-updated on DPI/display changes) using `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` while animating and parking completely at rest for **0% idle CPU**.
+
+### Packaging & Distribution
+- Updated release artifacts (`SeedLine-v1.1.0-windows-x64.exe`, `SeedLine-v1.1.0-windows-x64.zip`, and `SHA256SUMS.txt`).
+
 ## [1.0.0] - 2026-12-21
 
 First official stable release of **SeedLine** — an ultra-lightweight, local-first project timeline and multi-harness AI agent tracker packaged as a single native Windows executable (`~2.2 MB`, zero WebView2, 0% idle CPU).

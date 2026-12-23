@@ -3,22 +3,30 @@ use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    Arc, Condvar, Mutex,
+};
+use std::thread::{self, JoinHandle};
 
 use seedline_core::{DockEdge, ThemeMode, UiPreferences};
 use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, ERROR_SUCCESS, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    BOOL, CloseHandle, ERROR_SUCCESS, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWMWCP_DEFAULT, DWMWCP_ROUND,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_WINDOW_CORNER_PREFERENCE,
+    DwmEnableBlurBehindWindow, DwmGetCompositionTimingInfo, DwmSetWindowAttribute, DWMWCP_DEFAULT,
+    DWMWCP_ROUND, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_TIMING_INFO,
+    DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DeleteObject,
-    DIB_RGB_COLORS, GetDC, GetMonitorInfoW, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow, ReleaseDC,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DeleteObject, DEVMODEW,
+    DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetDC, GetMonitorInfoW, HBITMAP,
+    HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
+    MonitorFromWindow, ReleaseDC,
 };
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -27,9 +35,14 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::{
+    CreateWaitableTimerExW, CreateWaitableTimerW, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -54,7 +67,11 @@ use crate::theme::{Rgba, ThemePalette};
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 101;
 pub const WM_OUTSIDE_CLICK: u32 = WM_APP + 103;
+pub const WM_ANIM_FRAME: u32 = WM_APP + 104;
 const TRAY_ICON_ID: u32 = 1;
+
+pub const MIN_REFRESH_RATE_HZ: u32 = 60;
+pub const MAX_REFRESH_RATE_HZ: u32 = 240;
 
 pub const CMD_TOGGLE_DRAWER: usize = 1001;
 pub const CMD_THEME_LIGHT: usize = 1002;
@@ -337,6 +354,319 @@ pub fn is_system_reduced_motion() -> bool {
             !enabled.as_bool()
         } else {
             false
+        }
+    }
+}
+
+/// Clamps a queried display refresh rate to `[60, 240]` Hz, falling back to `60` Hz for
+/// invalid / default (`0` or `1`) values reported by virtual or remote adapters.
+pub fn clamp_refresh_rate_hz(raw_hz: u32) -> u32 {
+    if raw_hz <= 1 {
+        MIN_REFRESH_RATE_HZ
+    } else {
+        raw_hz.clamp(MIN_REFRESH_RATE_HZ, MAX_REFRESH_RATE_HZ)
+    }
+}
+
+/// Computes the rounded target frame interval in microseconds for a given monitor refresh rate.
+pub fn frame_interval_us_for_hz(hz: u32) -> u64 {
+    let clamped = clamp_refresh_rate_hz(hz) as u64;
+    (1_000_000 + clamped / 2) / clamped
+}
+
+/// Queries the native refresh rate (Hz) of the monitor hosting `hwnd` via `EnumDisplaySettingsW`,
+/// falling back to `DwmGetCompositionTimingInfo` and clamping within `60..=240` Hz.
+pub fn monitor_refresh_rate_hz_for_window(hwnd: HWND) -> u32 {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut info.monitorInfo).as_bool() {
+            let mut devmode = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if EnumDisplaySettingsW(
+                PCWSTR(info.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut devmode,
+            )
+            .as_bool()
+                && devmode.dmDisplayFrequency > 1
+            {
+                return clamp_refresh_rate_hz(devmode.dmDisplayFrequency);
+            }
+        }
+
+        let mut timing = DWM_TIMING_INFO {
+            cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+            ..Default::default()
+        };
+        if DwmGetCompositionTimingInfo(HWND::default(), &mut timing).is_ok()
+            && timing.rateRefresh.uiDenominator > 0
+            && timing.rateRefresh.uiNumerator > 0
+        {
+            let hz = ((timing.rateRefresh.uiNumerator as f64
+                / timing.rateRefresh.uiDenominator as f64)
+                .round() as u32)
+                .max(1);
+            return clamp_refresh_rate_hz(hz);
+        }
+    }
+    MIN_REFRESH_RATE_HZ
+}
+
+/// High-resolution monotonic delta-time clock backed by Win32 `QueryPerformanceCounter`.
+#[derive(Debug, Clone, Copy)]
+pub struct QpcClock {
+    freq: i64,
+    last: i64,
+}
+
+impl QpcClock {
+    pub fn new() -> Self {
+        let mut freq = 0i64;
+        let mut now = 0i64;
+        unsafe {
+            let _ = QueryPerformanceFrequency(&mut freq);
+            let _ = QueryPerformanceCounter(&mut now);
+        }
+        Self {
+            freq: freq.max(1),
+            last: now,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let mut now = 0i64;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut now);
+        }
+        self.last = now;
+    }
+
+    /// Returns elapsed seconds since the previous `reset()` / `tick_secs()`, clamped to `0..=0.1s`.
+    pub fn tick_secs(&mut self) -> f32 {
+        let mut now = 0i64;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut now);
+        }
+        let delta = (now - self.last).max(0);
+        self.last = now;
+        (delta as f64 / self.freq as f64).clamp(0.0, 0.1) as f32
+    }
+}
+
+struct HighResTimerPeriod(bool);
+
+impl HighResTimerPeriod {
+    fn acquire() -> Self {
+        let ok = unsafe { timeBeginPeriod(1) == 0 };
+        Self(ok)
+    }
+}
+
+impl Drop for HighResTimerPeriod {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+            self.0 = false;
+        }
+    }
+}
+
+struct PacerState {
+    active: bool,
+    shutdown: bool,
+}
+
+struct FramePacerShared {
+    state: Mutex<PacerState>,
+    condvar: Condvar,
+    interval_us: AtomicU64,
+    frame_pending: AtomicBool,
+}
+
+/// Adaptive high-refresh-rate on-demand animation frame driver (60–240Hz).
+///
+/// - When idle (`set_active(false)`), the worker thread parks on a kernel `Condvar` and releases
+///   `timeEndPeriod(1)` immediately -> **0% idle CPU**.
+/// - While active (`set_active(true)`), acquires `timeBeginPeriod(1)` and paces frames via
+///   `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + `QueryPerformanceCounter`, coalescing `WM_ANIM_FRAME`
+///   via `frame_pending` so the Win32 message queue is never flooded.
+pub struct FramePacer {
+    shared: Arc<FramePacerShared>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl FramePacer {
+    pub fn new(hwnd: HWND, initial_hz: u32) -> Self {
+        let shared = Arc::new(FramePacerShared {
+            state: Mutex::new(PacerState {
+                active: false,
+                shutdown: false,
+            }),
+            condvar: Condvar::new(),
+            interval_us: AtomicU64::new(frame_interval_us_for_hz(initial_hz)),
+            frame_pending: AtomicBool::new(false),
+        });
+        let thread_shared = Arc::clone(&shared);
+        let hwnd_raw = hwnd.0 as usize;
+
+        let handle = thread::Builder::new()
+            .name("seedline-frame-pacer".into())
+            .spawn(move || frame_pacer_loop(hwnd_raw, thread_shared))
+            .ok();
+
+        Self { shared, handle }
+    }
+
+    pub fn set_refresh_rate_hz(&self, hz: u32) {
+        self.shared
+            .interval_us
+            .store(frame_interval_us_for_hz(hz), Ordering::Relaxed);
+    }
+
+    pub fn set_active(&self, active: bool) {
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.active != active {
+            guard.active = active;
+            if !active {
+                self.shared.frame_pending.store(false, Ordering::Release);
+            }
+            self.shared.condvar.notify_one();
+        }
+    }
+
+    pub fn mark_frame_consumed(&self) {
+        self.shared.frame_pending.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for FramePacer {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.active = false;
+            guard.shutdown = true;
+            self.shared.condvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn frame_pacer_loop(hwnd_raw: usize, shared: Arc<FramePacerShared>) {
+    let mut freq = 0i64;
+    unsafe {
+        let _ = QueryPerformanceFrequency(&mut freq);
+    }
+    let freq = freq.max(1);
+
+    loop {
+        {
+            let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !guard.active && !guard.shutdown {
+                guard = shared.condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            if guard.shutdown {
+                return;
+            }
+        }
+
+        // Acquire 1ms timer resolution strictly while animating; released on scope exit.
+        let _period_guard = HighResTimerPeriod::acquire();
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .or_else(|_| CreateWaitableTimerW(None, true, PCWSTR::null()))
+            .ok()
+        };
+
+        let mut next_qpc = 0i64;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut next_qpc);
+        }
+
+        loop {
+            {
+                let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.active || guard.shutdown {
+                    break;
+                }
+            }
+
+            let interval_us = shared.interval_us.load(Ordering::Relaxed).max(4_000);
+            let interval_ticks = ((freq as i128 * interval_us as i128) / 1_000_000) as i64;
+            let interval_ticks = interval_ticks.max(1);
+
+            let mut now_qpc = 0i64;
+            unsafe {
+                let _ = QueryPerformanceCounter(&mut now_qpc);
+            }
+            next_qpc += interval_ticks;
+            if next_qpc + interval_ticks * 2 < now_qpc {
+                next_qpc = now_qpc + interval_ticks;
+            }
+            let remaining_ticks = (next_qpc - now_qpc).max(0);
+            let remaining_100ns =
+                ((remaining_ticks as i128 * 10_000_000) / freq as i128).max(5_000) as i64;
+
+            if let Some(h_timer) = timer {
+                let due_time = -remaining_100ns;
+                unsafe {
+                    if SetWaitableTimer(h_timer, &due_time, 0, None, None, false).is_ok() {
+                        let _ = WaitForSingleObject(h_timer, INFINITE);
+                    } else {
+                        thread::sleep(std::time::Duration::from_micros(interval_us));
+                    }
+                }
+            } else {
+                thread::sleep(std::time::Duration::from_micros(interval_us));
+            }
+
+            {
+                let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.active || guard.shutdown {
+                    break;
+                }
+            }
+
+            if !shared.frame_pending.swap(true, Ordering::AcqRel) {
+                unsafe {
+                    if PostMessageW(
+                        HWND(hwnd_raw as *mut std::ffi::c_void),
+                        WM_ANIM_FRAME,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                    .is_err()
+                    {
+                        shared.frame_pending.store(false, Ordering::Release);
+                    }
+                }
+            }
+        }
+
+        if let Some(h_timer) = timer {
+            unsafe {
+                let _ = CloseHandle(h_timer);
+            }
         }
     }
 }
@@ -733,7 +1063,10 @@ fn create_four_leaf_tray_icon() -> Result<HICON, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_accent_gradient_color, should_detach_console};
+    use super::{
+        clamp_refresh_rate_hz, encode_accent_gradient_color, frame_interval_us_for_hz,
+        should_detach_console, MAX_REFRESH_RATE_HZ, MIN_REFRESH_RATE_HZ,
+    };
     use crate::theme::ThemePalette;
 
     #[test]
@@ -742,6 +1075,35 @@ mod tests {
         assert!(should_detach_console(1));
         assert!(!should_detach_console(2));
         assert!(!should_detach_console(5));
+    }
+
+    #[test]
+    fn refresh_rate_clamping_and_frame_intervals_cover_60_to_240hz() {
+        // Fallback and lower clamping
+        assert_eq!(clamp_refresh_rate_hz(0), MIN_REFRESH_RATE_HZ);
+        assert_eq!(clamp_refresh_rate_hz(1), MIN_REFRESH_RATE_HZ);
+        assert_eq!(clamp_refresh_rate_hz(30), MIN_REFRESH_RATE_HZ);
+        // Native high-refresh monitors preserved accurately
+        assert_eq!(clamp_refresh_rate_hz(60), 60);
+        assert_eq!(clamp_refresh_rate_hz(120), 120);
+        assert_eq!(clamp_refresh_rate_hz(144), 144);
+        assert_eq!(clamp_refresh_rate_hz(165), 165);
+        assert_eq!(clamp_refresh_rate_hz(240), 240);
+        // Upper clamping
+        assert_eq!(clamp_refresh_rate_hz(360), MAX_REFRESH_RATE_HZ);
+
+        // Microsecond intervals strictly decrease for higher refresh rates
+        let us_60 = frame_interval_us_for_hz(60);
+        let us_120 = frame_interval_us_for_hz(120);
+        let us_144 = frame_interval_us_for_hz(144);
+        let us_240 = frame_interval_us_for_hz(240);
+        assert_eq!(us_60, 16_667);
+        assert_eq!(us_120, 8_333);
+        assert_eq!(us_144, 6_944);
+        assert_eq!(us_240, 4_167);
+        assert!(us_60 > us_120 && us_120 > us_144 && us_144 > us_240);
+        assert_eq!(frame_interval_us_for_hz(0), us_60);
+        assert_eq!(frame_interval_us_for_hz(500), us_240);
     }
 
     #[test]

@@ -1,11 +1,11 @@
-; SeedLine v1.0.0 — Inno Setup 6 Installer Script
+; SeedLine v1.1.0 — Inno Setup 6 Installer Script
 ; Build on any machine with Inno Setup 6 (ISCC.exe):
 ;   ISCC.exe installer\SeedLine.iss
 ; Or override source binary path:
-;   ISCC.exe /DSourceExe="..\dist\SeedLine-v1.0.0-windows-x64.exe" installer\SeedLine.iss
+;   ISCC.exe /DSourceExe="..\dist\SeedLine-v1.1.0-windows-x64.exe" installer\SeedLine.iss
 
 #define MyAppName "SeedLine"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "SeedLine Contributors"
 #define MyAppURL "https://github.com/kong-shou/SeedLine"
 #define MyAppExeName "seedline.exe"

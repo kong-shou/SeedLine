@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Installs SeedLine v1.0.0 for the current Windows user (Windows PowerShell 5.1+ compatible).
+    Installs SeedLine v1.1.0 for the current Windows user (Windows PowerShell 5.1+ compatible).
 .DESCRIPTION
     Copies seedline.exe into %LOCALAPPDATA%\Programs\SeedLine\, creates a Start Menu shortcut,
     registers a per-user Windows Uninstall entry, and optionally adds a Desktop shortcut,
@@ -25,7 +25,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $AppName = "SeedLine"
-$AppVersion = "1.0.0"
+$AppVersion = "1.1.0"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
 

@@ -20,11 +20,14 @@ pub const PROJECT_CARD_HEIGHT: f32 = 88.0;
 pub const PROJECT_CARD_GAP: f32 = 10.0;
 pub const EVENT_CARD_HEIGHT: f32 = 82.0;
 pub const EVENT_CARD_GAP: f32 = 8.0;
+pub const EVENT_CARD_SUMMARY_COLLAPSED_HEIGHT: f32 = 31.0;
 
 pub const README_CARD_WIDTH: f32 = 348.0;
 pub const README_CARD_HEIGHT: f32 = 432.0;
-pub const README_CONNECTOR_GAP: f32 = 28.0;
-pub const README_CONNECTOR_OVERLAP: f32 = 6.0;
+pub const README_CONNECTOR_GAP: f32 = 30.0;
+pub const README_CONNECTOR_OVERLAP: f32 = 8.0;
+pub const README_CONNECTOR_PAD_V: f32 = 18.0;
+pub const README_PARALLAX_FACTOR: f32 = 0.40;
 pub const README_HEADER_HEIGHT: f32 = 44.0;
 pub const README_FOOTER_HEIGHT: f32 = 28.0;
 pub const README_RADIUS: f32 = 14.0;
@@ -401,6 +404,9 @@ fn position_ratio_for_cursor(
 pub struct ListViewLayout {
     pub filter_bar: RectF,
     pub filter_tabs: [RectF; 4],
+    pub sort_bar: RectF,
+    pub sort_mode_button: RectF,
+    pub sort_dir_button: RectF,
     pub list_viewport: RectF,
 }
 
@@ -436,6 +442,7 @@ pub struct ReadmePreviewPlacement {
     pub connector_rect: PixelRect,
     pub card_anchor_y_dips: f32,
     pub drawer_anchor_y_dips: f32,
+    pub drawer_anchor_y_screen: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -460,6 +467,7 @@ pub struct SettingsViewLayout {
     pub quick_card: RectF,
     pub btn_theme_light: RectF,
     pub btn_theme_dark: RectF,
+    pub btn_autostart: RectF,
     pub btn_reduced_motion: RectF,
     pub btn_reset_defaults: RectF,
 }
@@ -505,16 +513,40 @@ pub fn compute_list_view_layout(body: RectF) -> ListViewLayout {
         ),
     ];
 
+    let sort_bar = RectF::new(
+        body.left + pad_x,
+        (filter_bar.bottom + 7.0).min(body.bottom),
+        body.right - pad_x,
+        (filter_bar.bottom + 31.0).min(body.bottom),
+    );
+    let sort_dir_w = 28.0;
+    let sort_mode_w = 118.0;
+    let sort_dir_button = RectF::from_xywh(
+        sort_bar.right - sort_dir_w,
+        sort_bar.top,
+        sort_dir_w,
+        sort_bar.height(),
+    );
+    let sort_mode_button = RectF::from_xywh(
+        (sort_dir_button.left - 5.0 - sort_mode_w).max(sort_bar.left),
+        sort_bar.top,
+        sort_mode_w.min((sort_dir_button.left - 5.0 - sort_bar.left).max(1.0)),
+        sort_bar.height(),
+    );
+
     let list_viewport = RectF::new(
         body.left + pad_x,
-        (filter_bar.bottom + 10.0).min(body.bottom),
+        (sort_bar.bottom + 7.0).min(body.bottom),
         body.right - pad_x,
-        (body.bottom - 10.0).max(filter_bar.bottom + 10.0),
+        (body.bottom - 10.0).max(sort_bar.bottom + 7.0),
     );
 
     ListViewLayout {
         filter_bar,
         filter_tabs,
+        sort_bar,
+        sort_mode_button,
+        sort_dir_button,
         list_viewport,
     }
 }
@@ -522,6 +554,43 @@ pub fn compute_list_view_layout(body: RectF) -> ListViewLayout {
 pub fn compute_project_card_rect(viewport: RectF, index: usize, scroll_y: f32) -> RectF {
     let y = viewport.top + (index as f32) * (PROJECT_CARD_HEIGHT + PROJECT_CARD_GAP) - scroll_y;
     RectF::new(viewport.left, y, viewport.right, y + PROJECT_CARD_HEIGHT)
+}
+
+/// Computes the insertion slot (`0..=count`) during long-press drag-and-drop by comparing
+/// pointer Y to each project card's vertical midpoint.
+pub fn compute_drag_insert_index(
+    viewport: RectF,
+    count: usize,
+    scroll_y: f32,
+    pointer_y: f32,
+) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let pitch = PROJECT_CARD_HEIGHT + PROJECT_CARD_GAP;
+    let rel_y = pointer_y - viewport.top + scroll_y;
+    let raw = ((rel_y - PROJECT_CARD_HEIGHT * 0.5) / pitch).floor() + 1.0;
+    if raw.is_nan() || raw <= 0.0 {
+        0
+    } else {
+        (raw as usize).min(count)
+    }
+}
+
+/// Returns the Y coordinate for the horizontal insertion indicator bar in `list_viewport`.
+pub fn compute_drag_insert_y(
+    viewport: RectF,
+    insert_index: usize,
+    count: usize,
+    scroll_y: f32,
+) -> f32 {
+    if count == 0 || insert_index == 0 {
+        return viewport.top - scroll_y - 2.0;
+    }
+    let clamped = insert_index.min(count);
+    let prev_bottom =
+        viewport.top + (clamped as f32) * (PROJECT_CARD_HEIGHT + PROJECT_CARD_GAP) - PROJECT_CARD_GAP - scroll_y;
+    prev_bottom + PROJECT_CARD_GAP * 0.5
 }
 
 pub fn compute_detail_view_layout(body: RectF) -> DetailViewLayout {
@@ -751,7 +820,7 @@ pub fn compute_settings_view_layout(body: RectF, scroll_y: f32) -> SettingsViewL
     );
 
     let quick_top = interaction_card.bottom + gap;
-    let quick_h = 114.0;
+    let quick_h = 186.0;
     let quick_card = RectF::new(viewport.left, quick_top, viewport.right, quick_top + quick_h);
     let q_left = quick_card.left + 14.0;
     let q_w = (quick_card.width() - 28.0).max(40.0);
@@ -760,8 +829,9 @@ pub fn compute_settings_view_layout(body: RectF, scroll_y: f32) -> SettingsViewL
 
     let btn_theme_light = RectF::from_xywh(q_left, quick_card.top + 36.0, half_w, 28.0);
     let btn_theme_dark = RectF::from_xywh(btn_theme_light.right + q_gap, quick_card.top + 36.0, half_w, 28.0);
-    let btn_reduced_motion = RectF::from_xywh(q_left, quick_card.top + 74.0, half_w, 28.0);
-    let btn_reset_defaults = RectF::from_xywh(btn_reduced_motion.right + q_gap, quick_card.top + 74.0, half_w, 28.0);
+    let btn_autostart = RectF::from_xywh(q_left, quick_card.top + 72.0, q_w, 30.0);
+    let btn_reduced_motion = RectF::from_xywh(q_left, quick_card.top + 108.0, q_w, 30.0);
+    let btn_reset_defaults = RectF::from_xywh(q_left, quick_card.top + 146.0, q_w, 28.0);
 
     let content_height = (quick_card.bottom - y0).max(0.0);
 
@@ -786,19 +856,53 @@ pub fn compute_settings_view_layout(body: RectF, scroll_y: f32) -> SettingsViewL
         quick_card,
         btn_theme_light,
         btn_theme_dark,
+        btn_autostart,
         btn_reduced_motion,
         btn_reset_defaults,
     }
 }
 
-/// Computes placement for the hover `README.md` side preview popover and its Bezier connector.
-/// Defaults to the left side of the drawer, automatically flipping to the right side when the
-/// drawer is docked to the left monitor edge or when the left side lacks room.
+/// Computes target placement for the hover `README.md` side preview popover and its S-curve
+/// Bezier connector from the pointer's vertical screen coordinate (`pointer_y_screen`).
+/// Uses parallax vertical following around the drawer midpoint (strictly clamped to `work_area`)
+/// and anchors the README side at the popover's vertical midpoint so the connector forms a
+/// natural S-curve rather than a degenerate horizontal line.
 pub fn compute_readme_preview_placement(
     work_area: PixelRect,
     drawer_rect: PixelRect,
     dock_edge: DockEdge,
-    anchor_y_screen: i32,
+    pointer_y_screen: i32,
+    dpi_scale: f32,
+) -> ReadmePreviewPlacement {
+    let scale = dpi_scale.max(0.5);
+    let margin = (8.0 * scale).round() as i32;
+    let max_card_h = (work_area.height() - margin * 2).max(200);
+    let card_h = ((README_CARD_HEIGHT * scale).round() as i32).min(max_card_h);
+
+    let drawer_mid_y = (drawer_rect.top + drawer_rect.bottom) as f32 * 0.5;
+    let target_center_y =
+        drawer_mid_y + (pointer_y_screen as f32 - drawer_mid_y) * README_PARALLAX_FACTOR;
+    let target_card_top = (target_center_y - card_h as f32 * 0.5).round() as i32;
+
+    build_readme_preview_placement(
+        work_area,
+        drawer_rect,
+        dock_edge,
+        target_card_top,
+        pointer_y_screen,
+        dpi_scale,
+    )
+}
+
+/// Builds a `ReadmePreviewPlacement` for an explicit (or smoothly interpolated) README card top
+/// and drawer-side anchor Y in physical screen pixels, clamping strictly inside `work_area` and
+/// dynamically sizing `connector_rect` with generous padding to avoid clipping any S-curve arc.
+pub fn build_readme_preview_placement(
+    work_area: PixelRect,
+    drawer_rect: PixelRect,
+    dock_edge: DockEdge,
+    card_top_screen: i32,
+    drawer_anchor_y_screen: i32,
     dpi_scale: f32,
 ) -> ReadmePreviewPlacement {
     let scale = dpi_scale.max(0.5);
@@ -838,29 +942,34 @@ pub fn compute_readme_preview_placement(
     };
 
     let max_top = (work_area.bottom - margin - card_h).max(work_area.top + margin);
-    let card_top = (anchor_y_screen - card_h / 2).clamp(work_area.top + margin, max_top);
+    let card_top = card_top_screen.clamp(work_area.top + margin, max_top);
     let card_rect = PixelRect::new(card_left, card_top, card_left + card_w, card_top + card_h);
 
     let pad_anchor = (32.0 * scale).round() as i32;
-    let card_anchor_y = anchor_y_screen.clamp(
+    let card_mid_y = card_rect.top + card_h / 2;
+    let card_anchor_y = card_mid_y.clamp(
         card_rect.top + pad_anchor,
         (card_rect.bottom - pad_anchor).max(card_rect.top + pad_anchor),
     );
-    let drawer_anchor_y = anchor_y_screen.clamp(drawer_rect.top + 8, (drawer_rect.bottom - 8).max(drawer_rect.top + 8));
+    let drawer_pad = (16.0 * scale).round() as i32;
+    let drawer_anchor_y = drawer_anchor_y_screen.clamp(
+        drawer_rect.top + drawer_pad,
+        (drawer_rect.bottom - drawer_pad).max(drawer_rect.top + drawer_pad),
+    );
 
-    let pad_v = (16.0 * scale).round() as i32;
+    let pad_v = (README_CONNECTOR_PAD_V * scale).round() as i32;
     let conn_top = card_anchor_y.min(drawer_anchor_y) - pad_v;
-    let conn_bottom = (card_anchor_y.max(drawer_anchor_y) + pad_v).max(conn_top + 16);
+    let conn_bottom = (card_anchor_y.max(drawer_anchor_y) + pad_v).max(conn_top + pad_v * 2);
 
     let (conn_left, conn_right) = match side {
         ReadmePreviewSide::Left => {
             let l = card_rect.right - overlap;
-            let r = (drawer_rect.left + overlap).max(l + 12);
+            let r = (drawer_rect.left + overlap).max(l + 16);
             (l, r)
         }
         ReadmePreviewSide::Right => {
             let l = drawer_rect.right - overlap;
-            let r = (card_rect.left + overlap).max(l + 12);
+            let r = (card_rect.left + overlap).max(l + 16);
             (l, r)
         }
     };
@@ -875,6 +984,7 @@ pub fn compute_readme_preview_placement(
         connector_rect,
         card_anchor_y_dips,
         drawer_anchor_y_dips,
+        drawer_anchor_y_screen: drawer_anchor_y,
     }
 }
 
@@ -900,6 +1010,72 @@ pub fn is_point_outside_windows(
 pub fn compute_event_card_rect(viewport: RectF, index: usize, scroll_y: f32) -> RectF {
     let y = viewport.top + (index as f32) * (EVENT_CARD_HEIGHT + EVENT_CARD_GAP) - scroll_y;
     RectF::new(viewport.left, y, viewport.right, y + EVENT_CARD_HEIGHT)
+}
+
+/// Returns `true` when a wrapped event summary height overflows the compact collapsed card budget.
+pub fn is_event_summary_truncated(measured_summary_height: f32) -> bool {
+    measured_summary_height > EVENT_CARD_SUMMARY_COLLAPSED_HEIGHT + 2.0
+}
+
+/// Computes the vertical timeline card height for collapsed vs expanded states.
+pub fn compute_event_card_height(
+    expanded: bool,
+    measured_summary_height: f32,
+    measured_meta_height: f32,
+) -> f32 {
+    if !expanded {
+        return EVENT_CARD_HEIGHT;
+    }
+    let summary_h = measured_summary_height.max(EVENT_CARD_SUMMARY_COLLAPSED_HEIGHT);
+    let meta_h = measured_meta_height.max(16.0);
+    // Header (29) + full summary + gap (6) + divider/pad (5) + wrapped meta + footer row (22)
+    (29.0 + summary_h + 6.0 + 5.0 + meta_h + 22.0).max(EVENT_CARD_HEIGHT + 18.0)
+}
+
+/// Computes the smoothly interpolated vertical timeline card height for an animated
+/// `expand_progress` in `0.0..=1.0`, pushing subsequent cards smoothly in real time.
+pub fn compute_event_card_height_animated(
+    expand_progress: f32,
+    measured_summary_height: f32,
+    measured_meta_height: f32,
+) -> f32 {
+    let t = expand_progress.clamp(0.0, 1.0);
+    if t <= 1e-4 {
+        return EVENT_CARD_HEIGHT;
+    }
+    let expanded_h = compute_event_card_height(true, measured_summary_height, measured_meta_height);
+    EVENT_CARD_HEIGHT + (expanded_h - EVENT_CARD_HEIGHT) * t
+}
+
+/// Computes stacked variable-height event card rects (in display order) and total list height.
+pub fn compute_variable_event_card_rects(
+    viewport: RectF,
+    heights: &[f32],
+    scroll_y: f32,
+) -> (Vec<RectF>, f32) {
+    let mut rects = Vec::with_capacity(heights.len());
+    let mut y = viewport.top - scroll_y;
+    let mut total_h = 0.0;
+    for (i, &h) in heights.iter().enumerate() {
+        let card_h = h.max(EVENT_CARD_HEIGHT);
+        rects.push(RectF::new(viewport.left, y, viewport.right, y + card_h));
+        y += card_h + EVENT_CARD_GAP;
+        total_h += card_h;
+        if i + 1 < heights.len() {
+            total_h += EVENT_CARD_GAP;
+        }
+    }
+    (rects, total_h)
+}
+
+/// Computes the scrollable summary text viewport inside the DAG bottom inspector card.
+pub fn compute_dag_inspector_summary_rect(inspector: RectF) -> RectF {
+    RectF::new(
+        inspector.left + 10.0,
+        inspector.top + 29.0,
+        (inspector.right - 16.0).max(inspector.left + 20.0),
+        (inspector.bottom - 31.0).max(inspector.top + 31.0),
+    )
 }
 
 /// Computes the exact underline rect and padded pointer hit rect for an inline text link
@@ -1077,6 +1253,9 @@ mod tests {
         assert!(settings.blur_slider_track.width() > 100.0);
         assert!(settings.readme_delay_slider_track.width() > 100.0);
         assert!(settings.readme_lines_slider_track.width() > 100.0);
+        assert!(settings.btn_autostart.top >= settings.btn_theme_light.bottom);
+        assert!(settings.btn_reduced_motion.top >= settings.btn_autostart.bottom);
+        assert!(settings.btn_reset_defaults.bottom <= settings.quick_card.bottom);
         assert!(settings.content_height > settings.viewport.height());
         assert!(regions.theme_button.width() >= 78.0);
     }
@@ -1125,6 +1304,63 @@ mod tests {
     }
 
     #[test]
+    fn readme_preview_follows_mouse_y_with_parallax_and_non_degenerate_s_curve() {
+        let monitor = PixelRect::new(0, 0, 1920, 1040);
+        let right_drawer = compute_drawer_window_rect(monitor, DockEdge::Right, 0.5, 1.0);
+
+        // Upper card vs lower card: card_rect follows pointer Y with 0.40 parallax & stays clamped,
+        // while drawer anchor tracks pointer Y and README-side anchor pins to the child midpoint.
+        let top_place =
+            compute_readme_preview_placement(monitor, right_drawer, DockEdge::Right, 340, 1.0);
+        let bot_place =
+            compute_readme_preview_placement(monitor, right_drawer, DockEdge::Right, 740, 1.0);
+
+        assert_eq!(top_place.drawer_anchor_y_screen, 340);
+        assert_eq!(bot_place.drawer_anchor_y_screen, 740);
+        assert!(bot_place.card_rect.top > top_place.card_rect.top);
+        assert!(top_place.card_rect.top >= monitor.top + 8);
+        assert!(bot_place.card_rect.bottom <= monitor.bottom - 8);
+
+        // Verify README-side anchor is pinned at the child window vertical midpoint
+        let top_expected_mid = top_place.card_rect.top + top_place.card_rect.height() / 2;
+        assert_eq!(
+            (top_place.connector_rect.top as f32 + top_place.card_anchor_y_dips).round() as i32,
+            top_expected_mid
+        );
+
+        // Non-degenerate S-curve: README-side anchor and drawer-side anchor have opposite vertical
+        // offsets for top vs bottom cards and connector bounds enclose both with generous padding.
+        assert!(top_place.card_anchor_y_dips > top_place.drawer_anchor_y_dips + 20.0);
+        assert!(bot_place.card_anchor_y_dips + 20.0 < bot_place.drawer_anchor_y_dips);
+        assert!(
+            top_place.connector_rect.height() as f32
+                >= (top_place.card_anchor_y_dips - top_place.drawer_anchor_y_dips).abs()
+                    + README_CONNECTOR_PAD_V * 2.0
+                    - 1.0
+        );
+        assert!(
+            bot_place.connector_rect.height() as f32
+                >= (bot_place.card_anchor_y_dips - bot_place.drawer_anchor_y_dips).abs()
+                    + README_CONNECTOR_PAD_V * 2.0
+                    - 1.0
+        );
+
+        // Extreme pointer Y clamps safely inside a high-DPI secondary monitor
+        let secondary = PixelRect::new(-1920, 0, 0, 900);
+        let left_drawer = compute_drawer_window_rect(secondary, DockEdge::Left, 0.5, 1.5);
+        let extreme_top =
+            compute_readme_preview_placement(secondary, left_drawer, DockEdge::Left, -500, 1.5);
+        let extreme_bot =
+            compute_readme_preview_placement(secondary, left_drawer, DockEdge::Left, 1800, 1.5);
+        assert_eq!(extreme_top.side, ReadmePreviewSide::Right);
+        assert_eq!(extreme_bot.side, ReadmePreviewSide::Right);
+        assert!(extreme_top.card_rect.top >= secondary.top);
+        assert!(extreme_bot.card_rect.bottom <= secondary.bottom);
+        assert!(extreme_top.card_rect.right <= secondary.right);
+        assert!(extreme_bot.card_rect.right <= secondary.right);
+    }
+
+    #[test]
     fn text_link_rects_match_measured_width_and_clamp_to_line() {
         let line = RectF::from_xywh(24.0, 120.0, 360.0, 18.0);
         let (ul, hit) = compute_text_link_rects(line, 140.0, 6.0);
@@ -1136,5 +1372,70 @@ mod tests {
         let (ul_clamped, hit_clamped) = compute_text_link_rects(line, 500.0, 6.0);
         assert_eq!(ul_clamped.right, line.right);
         assert_eq!(hit_clamped.right, line.right);
+    }
+
+    #[test]
+    fn variable_event_cards_and_dag_inspector_viewport_compute_cleanly() {
+        assert!(!is_event_summary_truncated(28.0));
+        assert!(is_event_summary_truncated(48.0));
+
+        let collapsed_h = compute_event_card_height(false, 96.0, 32.0);
+        assert_eq!(collapsed_h, EVENT_CARD_HEIGHT);
+
+        let expanded_h = compute_event_card_height(true, 96.0, 32.0);
+        assert!(expanded_h > collapsed_h + 70.0);
+
+        let anim_0 = compute_event_card_height_animated(0.0, 96.0, 32.0);
+        let anim_half = compute_event_card_height_animated(0.5, 96.0, 32.0);
+        let anim_1 = compute_event_card_height_animated(1.0, 96.0, 32.0);
+        assert_eq!(anim_0, collapsed_h);
+        assert_eq!(anim_1, expanded_h);
+        assert!((anim_half - (collapsed_h + expanded_h) * 0.5).abs() < 1e-4);
+        assert_eq!(compute_event_card_height_animated(-0.2, 96.0, 32.0), collapsed_h);
+        assert_eq!(compute_event_card_height_animated(1.5, 96.0, 32.0), expanded_h);
+
+        let viewport = RectF::from_xywh(14.0, 200.0, 390.0, 300.0);
+        let heights = [collapsed_h, expanded_h, collapsed_h];
+        let (rects, total_h) = compute_variable_event_card_rects(viewport, &heights, 12.0);
+        assert_eq!(rects.len(), 3);
+        assert!((rects[0].top - (200.0 - 12.0)).abs() < 1e-4);
+        assert!((rects[1].top - (rects[0].bottom + EVENT_CARD_GAP)).abs() < 1e-4);
+        assert!((rects[2].top - (rects[1].bottom + EVENT_CARD_GAP)).abs() < 1e-4);
+        assert!((total_h - (collapsed_h * 2.0 + expanded_h + EVENT_CARD_GAP * 2.0)).abs() < 1e-4);
+
+        let inspector = RectF::from_xywh(14.0, 480.0, 390.0, 108.0);
+        let summary = compute_dag_inspector_summary_rect(inspector);
+        assert!(summary.left > inspector.left);
+        assert!(summary.right < inspector.right);
+        assert!(summary.height() >= 40.0);
+    }
+
+    #[test]
+    fn list_sort_bar_and_drag_insert_geometry_stay_consistent() {
+        let regions = compute_drawer_regions(DRAWER_WIDTH, DRAWER_HEIGHT);
+        let list = compute_list_view_layout(regions.body);
+        assert!(list.sort_bar.top >= list.filter_bar.bottom);
+        assert!(list.list_viewport.top >= list.sort_bar.bottom);
+        assert!(list.sort_mode_button.right < list.sort_dir_button.left);
+        assert!(list.sort_dir_button.right <= list.sort_bar.right);
+
+        let vp = list.list_viewport;
+        let pitch = PROJECT_CARD_HEIGHT + PROJECT_CARD_GAP;
+        assert_eq!(compute_drag_insert_index(vp, 0, 0.0, vp.top), 0);
+        assert_eq!(compute_drag_insert_index(vp, 4, 0.0, vp.top + 10.0), 0);
+        assert_eq!(
+            compute_drag_insert_index(vp, 4, 0.0, vp.top + PROJECT_CARD_HEIGHT * 0.5 + 1.0),
+            1
+        );
+        assert_eq!(
+            compute_drag_insert_index(vp, 4, 0.0, vp.top + pitch * 2.0 + PROJECT_CARD_HEIGHT * 0.6),
+            3
+        );
+        assert_eq!(compute_drag_insert_index(vp, 4, 0.0, vp.top + pitch * 10.0), 4);
+
+        let y0 = compute_drag_insert_y(vp, 0, 4, 0.0);
+        let y1 = compute_drag_insert_y(vp, 1, 4, 0.0);
+        assert!(y1 > y0 + PROJECT_CARD_HEIGHT);
+        assert!((y1 - (vp.top + PROJECT_CARD_HEIGHT + PROJECT_CARD_GAP * 0.5)).abs() < 1e-4);
     }
 }

@@ -14,7 +14,7 @@ pub const MIN_BACKDROP_BLUR: f32 = 0.0;
 pub const MAX_BACKDROP_BLUR: f32 = 1.0;
 pub const DEFAULT_BACKDROP_BLUR: f32 = 0.0;
 pub const DEFAULT_AUTO_COLLAPSE_ON_OUTSIDE_CLICK: bool = true;
-pub const MIN_README_PREVIEW_DELAY_MS: u32 = 500;
+pub const MIN_README_PREVIEW_DELAY_MS: u32 = 0;
 pub const MAX_README_PREVIEW_DELAY_MS: u32 = 8000;
 pub const DEFAULT_README_PREVIEW_DELAY_MS: u32 = 3000;
 pub const MIN_README_PREVIEW_LINES: u32 = 10;
@@ -177,6 +177,47 @@ impl Default for ThemeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSortMode {
+    UpdatedAt,
+    CreatedAt,
+    Name,
+    EventCount,
+    Custom,
+}
+
+impl Default for ProjectSortMode {
+    fn default() -> Self {
+        Self::UpdatedAt
+    }
+}
+
+pub fn compare_iso_timestamps(a: &str, b: &str) -> std::cmp::Ordering {
+    match (
+        chrono::DateTime::parse_from_rfc3339(a.trim()),
+        chrono::DateTime::parse_from_rfc3339(b.trim()),
+    ) {
+        (Ok(ta), Ok(tb)) => ta.cmp(&tb),
+        _ => a.trim().cmp(b.trim()),
+    }
+}
+
+fn sanitize_project_order(raw: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(raw.len());
+    let mut cleaned = Vec::with_capacity(raw.len());
+    for id in raw {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            cleaned.push(trimmed.to_string());
+        }
+    }
+    cleaned
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPreferences {
@@ -190,6 +231,9 @@ pub struct UiPreferences {
     pub auto_collapse_on_outside_click: bool,
     pub readme_preview_delay_ms: u32,
     pub readme_preview_lines: u32,
+    pub project_sort_mode: ProjectSortMode,
+    pub project_sort_desc: bool,
+    pub custom_project_order: Vec<String>,
 }
 
 impl Default for UiPreferences {
@@ -205,6 +249,9 @@ impl Default for UiPreferences {
             auto_collapse_on_outside_click: DEFAULT_AUTO_COLLAPSE_ON_OUTSIDE_CLICK,
             readme_preview_delay_ms: DEFAULT_README_PREVIEW_DELAY_MS,
             readme_preview_lines: DEFAULT_README_PREVIEW_LINES,
+            project_sort_mode: ProjectSortMode::UpdatedAt,
+            project_sort_desc: true,
+            custom_project_order: Vec::new(),
         }
     }
 }
@@ -245,6 +292,7 @@ impl UiPreferences {
         self.readme_preview_delay_ms =
             Self::clamp_readme_preview_delay_ms(self.readme_preview_delay_ms);
         self.readme_preview_lines = Self::clamp_readme_preview_lines(self.readme_preview_lines);
+        self.custom_project_order = sanitize_project_order(self.custom_project_order);
         self
     }
 }

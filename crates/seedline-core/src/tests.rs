@@ -380,6 +380,9 @@ fn registry_preferences_roundtrip() {
         default_prefs.readme_preview_lines,
         crate::models::DEFAULT_README_PREVIEW_LINES
     );
+    assert_eq!(default_prefs.project_sort_mode, crate::models::ProjectSortMode::UpdatedAt);
+    assert!(default_prefs.project_sort_desc);
+    assert!(default_prefs.custom_project_order.is_empty());
 
     let custom = UiPreferences {
         dock_edge: DockEdge::Left,
@@ -392,17 +395,31 @@ fn registry_preferences_roundtrip() {
         auto_collapse_on_outside_click: false,
         readme_preview_delay_ms: 1500,
         readme_preview_lines: 80,
+        project_sort_mode: crate::models::ProjectSortMode::Custom,
+        project_sort_desc: false,
+        custom_project_order: vec!["beta".into(), "alpha".into()],
     };
     svc.set_preferences(custom.clone()).unwrap();
     assert_eq!(svc.get_preferences().unwrap(), custom);
 
-    // Out-of-range values are clamped cleanly on save
+    // Zero-ms instant README preview delay persists cleanly without clamping up
+    let instant_prefs = svc
+        .set_preferences(UiPreferences {
+            readme_preview_delay_ms: 0,
+            ..custom.clone()
+        })
+        .unwrap();
+    assert_eq!(instant_prefs.readme_preview_delay_ms, 0);
+    assert_eq!(svc.get_preferences().unwrap().readme_preview_delay_ms, 0);
+
+    // Out-of-range values are clamped cleanly & duplicate/blank order entries sanitized on save
     let clamped = svc
         .set_preferences(UiPreferences {
             window_opacity: 0.10,
             backdrop_blur: 2.50,
-            readme_preview_delay_ms: 100,
+            readme_preview_delay_ms: 12000,
             readme_preview_lines: 999,
+            custom_project_order: vec!["beta".into(), "  ".into(), "beta".into(), "gamma".into()],
             ..custom
         })
         .unwrap();
@@ -410,12 +427,13 @@ fn registry_preferences_roundtrip() {
     assert_eq!(clamped.backdrop_blur, crate::models::MAX_BACKDROP_BLUR);
     assert_eq!(
         clamped.readme_preview_delay_ms,
-        crate::models::MIN_README_PREVIEW_DELAY_MS
+        crate::models::MAX_README_PREVIEW_DELAY_MS
     );
     assert_eq!(
         clamped.readme_preview_lines,
         crate::models::MAX_README_PREVIEW_LINES
     );
+    assert_eq!(clamped.custom_project_order, vec!["beta", "gamma"]);
 }
 
 #[test]
@@ -457,6 +475,9 @@ fn registry_preferences_backward_compatible_without_opacity_or_blur_fields() {
         prefs.readme_preview_lines,
         crate::models::DEFAULT_README_PREVIEW_LINES
     );
+    assert_eq!(prefs.project_sort_mode, crate::models::ProjectSortMode::UpdatedAt);
+    assert!(prefs.project_sort_desc);
+    assert!(prefs.custom_project_order.is_empty());
 }
 
 #[test]

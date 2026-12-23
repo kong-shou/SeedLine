@@ -208,3 +208,100 @@
   - `installer/{install.ps1,uninstall.ps1,SeedLine.iss}`
   - `dist/{SeedLine-v1.0.0-windows-x64.exe,SeedLine-v1.0.0-windows-x64.zip,SHA256SUMS.txt}` (git-ignored)
 - **Notes / Open Issues**: No `git push` or GitHub Release has been executed yet; standing by for final acceptance before tagging and publishing `v1.0.0`.
+
+### [2026-12-21 14:02] M7 — Scrollable DAG Inspector Summary & Expandable Vertical Timeline Cards
+- **Status**: `done`
+- **Summary**:
+  - **Scrollable DAG Bottom Inspector Summary (`layout.rs`, `model.rs`, `renderer.rs`, `app.rs`)**: Added `compute_dag_inspector_summary_rect` and unified `clamp_vertical_scroll` helper. When the cursor is over the bottom inspector card in Branch DAG view, vertical mouse-wheel events scroll the summary text instead of panning the DAG canvas; added Direct2D axis-aligned clipping, a slim antique-gold scrollbar indicator on overflow, and automatic scroll reset to `0.0` when switching selected nodes, reloading a different selection, or leaving project detail.
+  - **Expandable / Collapsible Vertical Timeline Event Cards (`layout.rs`, `model.rs`, `renderer.rs`, `app.rs`)**: Tracked per-node expansion in `expanded_event_ids: HashSet<String>` (`toggle_expanded_event`). Collapsed cards keep the compact `82.0` DIP height and display a subtle `展开` hint when DirectWrite measures summary text overflow (`is_event_summary_truncated`). Clicking a card expands it to full wrapped summary height plus wrapped full metadata (`format_expanded_event_meta`: full `parent_ids`, `harness / session`, `ref_node_id`, full `commit_hash`, `tag`) and a `收起` hint; clicking again collapses it. Hovering switches the cursor to hand and highlights the border; `compute_vertical_timeline_metrics` and `compute_variable_event_card_rects` keep rendering, hit-testing, and scroll clamping synchronized.
+  - Appended immutable `ev_0008 [feat]` node to `seedline` (no module structure changes, so `AGENT_MAP.md` was left unchanged).
+- **Verification**:
+  - `cargo test` passed 46/46 tests with 0 warnings (`seedline-core`: 11, `seedline-ui`: 28 including new `variable_event_cards_and_dag_inspector_viewport_compute_cleanly` and `dag_inspector_scroll_clamping_and_vertical_list_expand_toggle`, `seedline-cli`: 7).
+  - `cargo build --release` succeeded with 0 warnings (`D:\Gemini work\SeedLine\target\release\seedline.exe`, `2,313,216 bytes` / `2.21 MB`).
+  - Executed `target\release\seedline.exe event add seedline --type feat` and `project show seedline` confirming `ev_0008 (#8) [feat]` recorded cleanly.
+- **Files Created / Changed**:
+  - `crates/seedline-ui/src/{layout.rs,model.rs,renderer.rs,app.rs}`
+  - `.project-log/{events.jsonl,meta.json}`, `DELIVERY.md`
+- **Notes / Open Issues**: Note that `dist\` still holds the `v1.0.0` release artifacts; re-package `dist\` if cutting `v1.0.1` / updating release binaries with M7.
+
+### [2026-12-21 14:25] M8 — Project List Multi-Mode Sorting & Long-Press Drag-to-Reorder
+- **Status**: `done`
+- **Summary**:
+  - **Core Sort Mode & Custom Order Persistence (`seedline-core/src/{models.rs,lib.rs,tests.rs}`)**: Added `ProjectSortMode` (`UpdatedAt` / `CreatedAt` / `Name` / `EventCount` / `Custom`), `compare_iso_timestamps` (RFC3339 comparison with lexical fallback), and backward-compatible `#[serde(default)]` fields `project_sort_mode`, `project_sort_desc`, and `custom_project_order` on `UiPreferences` (deduplicating and trimming blank IDs on save).
+  - **Sort Bar Layout, Deterministic Sorting & Filtered Reorder (`seedline-ui/src/{layout.rs,model.rs}`)**: Extended `ListViewLayout` with a compact `sort_bar`, `sort_mode_button`, and `sort_dir_button`; added `compute_drag_insert_index`, `compute_drag_insert_y`, `filter_and_sort_projects`, and `apply_filtered_reorder` (merging reordered visible items back into their matching slots while preserving hidden items under active status filters).
+  - **Sort Controls & Drag-and-Drop Visuals (`seedline-ui/src/{renderer.rs,app.rs}`)**: Rendered the compact sort bar (`共 N 项 · 长按卡片拖拽排序` + mode cycle chip + direction chip), subtle 2×3 dot grip on each project card, dashed placeholder box at the source slot, glowing antique-gold insertion bar with endpoint diamonds, and elevated floating dragged card. Wired `260ms` long-press hold timer (`LIST_DRAG_HOLD_TIMER_ID`), edge auto-scroll timer (`LIST_DRAG_SCROLL_TIMER_ID`), `IDC_SIZENS` drag cursor, `Esc` cancel, `list_drag_just_finished` guard preventing accidental detail open on drop, and outside-click collapse suppression during active drags.
+  - Appended immutable `ev_0009 [feat]` node to `seedline`.
+- **Verification**:
+  - `cargo test` passed 48/48 tests with 0 warnings (`seedline-core`: 11 including sort mode/custom order roundtrip, sanitization & legacy compatibility; `seedline-ui`: 30 including new `list_sort_bar_and_drag_insert_geometry_stay_consistent` and `project_sorting_modes_and_filtered_custom_reorder_work_cleanly`; `seedline-cli`: 7).
+  - `cargo build --release` succeeded with 0 warnings (`D:\Gemini work\SeedLine\target\release\seedline.exe`, `2,379,776 bytes` / `2.27 MB`).
+  - Executed `target\release\seedline.exe event add seedline --type feat` and `project show seedline` confirming `ev_0009 (#9) [feat]` recorded cleanly.
+- **Files Created / Changed**:
+  - `crates/seedline-core/src/{models.rs,lib.rs,tests.rs}`
+  - `crates/seedline-ui/src/{layout.rs,model.rs,renderer.rs,app.rs}`
+  - `.project-log/{events.jsonl,meta.json}`, `DELIVERY.md`
+- **Notes / Open Issues**: No new modules/files were added, so `AGENT_MAP.md` was left unchanged. `dist\` still holds the `v1.0.0` release artifacts; re-package when cutting a new release.
+
+### [2026-12-22 01:51] M9 — README Hover Preview Mouse-Y Follow, S-Curve Bezier Connector & 0ms Delay Floor
+- **Status**: `done`
+- **Summary**:
+  - **Mouse-Y Parallax Follow & True S-Curve Bezier Connector (`layout.rs`, `anim.rs`, `renderer.rs`, `app.rs`)**: Replaced identical-Y anchor clamping with parallax vertical tracking (`README_PARALLAX_FACTOR = 0.40`, `build_readme_preview_placement`) strictly clamped inside the active monitor work area, anchoring the README side at the popover midpoint and the drawer side at pointer Y across a `30 DIP` gap (`README_CONNECTOR_OVERLAP = 8.0`, `README_CONNECTOR_PAD_V = 18.0`). Dynamically sized `connector_hwnd` encloses the full `0.55`-control-point S-curve, midpoint antique-gold bead, and endpoint dots without clipping while preserving left/right dock auto-flipping and DPI scaling.
+  - **Smooth On-Demand Motion & Anti-Chase Lock (`anim.rs`, `app.rs`)**: Added exponentially damped `SmoothFollow` (`readme_card_top`, `readme_drawer_anchor_y`) driven by the existing on-demand 60fps timer (snaps to rest for 0% idle CPU, snaps immediately under `reduced_motion` / OS reduced motion). Locked popover and connector coordinates via `freeze_readme_position()` during transit close-grace and while the pointer is inside `readme_hwnd` so the window never drifts away during pointer transit or `Ctrl + Mouse Wheel` scrolling.
+  - **0ms Instant README Preview Delay Floor (`seedline-core/src/models.rs`, `model.rs`, `renderer.rs`, `app.rs`)**: Lowered `MIN_README_PREVIEW_DELAY_MS` from `500` to `0` (`0..=8000`, default `3000`, backward-compatible), updated the Settings slider and label (`0.0s – 8.0s`, displaying `0.0s (即时)` at `0`), and wired `0ms` instant open + seamless card-to-card content glide while suppressing triggers during list drag-to-reorder, `400ms` post-drop cooldown, and drawer collapse.
+  - Appended immutable `ev_0010 [feat]` node to `seedline`.
+- **Verification**:
+  - `cargo test` passed 50/50 tests with 0 warnings (`seedline-core`: 11 including `0ms` persistence & upper-bound clamping; `seedline-ui`: 32 including new `readme_preview_follows_mouse_y_with_parallax_and_non_degenerate_s_curve`, `readme_smooth_follow_settles_to_idle_and_respects_reduced_motion_and_freeze`, and `0ms` delay slider/label assertions; `seedline-cli`: 7).
+  - `cargo build --release` succeeded with 0 warnings (`D:\Gemini work\SeedLine\target\release\seedline.exe`, `2,384,384 bytes` / `2.27 MB`; rotated locked previous binary to `target\release\seedline.prev.exe` before linking).
+  - Executed `target\release\seedline.exe event add seedline --type feat` and `project show seedline` confirming `ev_0010 (#10) [feat]` recorded cleanly.
+- **Files Created / Changed**:
+  - `crates/seedline-core/src/{models.rs,tests.rs}`
+  - `crates/seedline-ui/src/{layout.rs,anim.rs,model.rs,renderer.rs,app.rs}`
+  - `.project-log/{events.jsonl,meta.json}`, `DELIVERY.md`
+- **Notes / Open Issues**: No new modules/files were added, so `AGENT_MAP.md` was left unchanged. Previous running binary was safely rotated to `target\release\seedline.prev.exe`; `dist\` still holds `v1.0.0` release artifacts until a new release is cut.
+
+### [2026-12-22 01:59] M9.1 — Swap Movable Bezier Endpoint (Pin Drawer Card Center, Move README Child Endpoint with Mouse Y)
+- **Status**: `done`
+- **Summary**:
+  - **Fixed Main-Window Card-Center Anchor (`layout.rs`, `app.rs`)**: Added `AppState::hovered_card_center_y_screen` and `readme_pinned_drawer_anchor_y` to pin the drawer-side Bezier anchor strictly to the hovered project card's vertical center (clamped inside the drawer viewport) instead of tracking raw mouse Y; switching cards updates the pinned center immediately.
+  - **Mouse-Y Driven README Child Window & Child-Side Endpoint (`layout.rs`, `anim.rs`, `app.rs`)**: Updated `compute_readme_preview_placement` / `build_readme_preview_placement` (`README_PARALLAX_FACTOR = 0.45`, `README_ANCHOR_FOLLOW_FACTOR = 0.75`) and replaced `MotionEngine::readme_drawer_anchor_y` with `readme_card_anchor_y` so both the README child popover vertical position (`readme_card_top`) and its child-side connector endpoint (`card_anchor_y_screen`, clamped within the child window's safe vertical range) glide smoothly with mouse Y against the fixed drawer dot, producing a clear S-curve even when moving within a single card.
+  - **Anti-Chase Lock Preserved (`anim.rs`, `app.rs`)**: Kept `freeze_readme_position()` active during close-grace transit and while the pointer is inside `readme_hwnd`, ensuring 0% idle CPU at rest and instant snapping under `reduced_motion`.
+  - Appended immutable `ev_0011 [fix]` node to `seedline`.
+- **Verification**:
+  - `cargo test` passed 50/50 tests with 0 warnings (`seedline-core`: 11; `seedline-ui`: 32 including updated `readme_preview_pins_drawer_anchor_to_card_center_while_child_follows_mouse_y` and `readme_smooth_follow_settles_to_idle_and_respects_reduced_motion_and_freeze`; `seedline-cli`: 7).
+  - `cargo build --release` succeeded with 0 warnings (`D:\Gemini work\SeedLine\target\release\seedline.exe`, `2,385,920 bytes` / `2.28 MB`; rotated locked previous binary to `target\release\seedline.prev.exe` before linking).
+  - Executed `target\release\seedline.exe event add seedline --type fix` and `project show seedline` confirming `ev_0011 (#11) [fix]` recorded cleanly.
+- **Files Created / Changed**:
+  - `crates/seedline-ui/src/{layout.rs,anim.rs,app.rs}`
+  - `.project-log/{events.jsonl,meta.json}`, `DELIVERY.md`
+- **Notes / Open Issues**: No new modules/files were added, so `AGENT_MAP.md` was left unchanged. Previous running binary was rotated to `target\release\seedline.prev.exe`.
+
+### [2026-12-22 02:03] M9.2 — Restore M9 Bezier Endpoint & 0.40 Parallax Behavior
+- **Status**: `done`
+- **Summary**:
+  - **Restored M9 Endpoint & Parallax Feel (`layout.rs`, `anim.rs`, `app.rs`)**: Reverted the M9.1 endpoint swap back to M9's preferred visual feel—drawer-side Bezier anchor (`drawer_anchor_y`) smoothly tracks pointer Y via `MotionEngine::readme_drawer_anchor_y`, README child window (`readme_card_top`) follows pointer Y with `README_PARALLAX_FACTOR = 0.40` clamped inside the active monitor work area, and the README-side Bezier anchor stays pinned at the child window's vertical midpoint (`card_rect.top + card_h / 2`).
+  - **Preserved M9 Features**: Retained the `0ms` instant preview delay floor (`0..=8000` in `seedline-core` and Settings UI), `freeze_readme_position()` anti-chase position lock during transit grace and inside `readme_hwnd`, and on-demand 60fps / `reduced_motion` handling (0% idle CPU at rest).
+  - Appended immutable `ev_0012 [opt]` node to `seedline`.
+- **Verification**:
+  - `cargo test` passed 50/50 tests with 0 warnings (`seedline-core`: 11; `seedline-ui`: 32 including `readme_preview_follows_mouse_y_with_parallax_and_non_degenerate_s_curve` asserting child-midpoint anchoring and `readme_smooth_follow_settles_to_idle_and_respects_reduced_motion_and_freeze`; `seedline-cli`: 7).
+  - `cargo build --release` succeeded with 0 warnings (`D:\Gemini work\SeedLine\target\release\seedline.exe`, `2,384,384 bytes` / `2.27 MB`).
+  - Executed `target\release\seedline.exe event add seedline --type opt` and `project show seedline` confirming `ev_0012 (#12) [opt]` recorded cleanly.
+- **Files Created / Changed**:
+  - `crates/seedline-ui/src/{layout.rs,anim.rs,app.rs}`
+  - `.project-log/{events.jsonl,meta.json}`, `DELIVERY.md`
+- **Notes / Open Issues**: No new modules/files were added, so `AGENT_MAP.md` was left unchanged. `dist\` still holds `v1.0.0` release artifacts until a new release is cut.
+
+### [2026-12-22 11:08] M10 — Smooth Status/Settings Controls, Animated Timeline Card Expand/Collapse & Adaptive High-Refresh Frame Driver
+- **Status**: `done`
+- **Summary**:
+  - **Smooth 3-Option Status Control & Settings Toggles/Sliders (`anim.rs`, `layout.rs`, `renderer.rs`, `app.rs`)**: Fixed the `FileWatcher`-triggered reload snap on `MotionEngine::status_pos` (guarding active transitions targeting the same status while animating external updates over `200ms` ease-out) and smoothly interpolated segmented pill fill, border, and active/inactive tab text colors. Added animated pill toggle switches (`draw_toggle_row`, `200ms` ease-out sliding thumb + track color blend) for `点击外部自动收起`, `开机自启`, and `减弱动画`, plus damped slider thumb/track transitions (`SmoothFollow`) and hover/drag thumb emphasis rings across all 4 sliders—snapping immediately under `reduced_motion`.
+  - **Animated Vertical Timeline Card Expand/Collapse (`anim.rs`, `layout.rs`, `renderer.rs`, `app.rs`)**: Added per-event `event_expand_tweens` (`200ms` ease-out) and `compute_event_card_height_animated`, smoothly interpolating card height and pushing subsequent cards in real time while keeping `clamp_detail_scrolls` synchronized on each frame. Added per-card Direct2D clipping (`PushAxisAlignedClip`), progressive divider/metadata alpha reveal (`format_expanded_event_meta`), and smooth collapsed/expanded footer cross-fading.
+  - **Adaptive High-Refresh Frame Driver (`Cargo.toml`, `system.rs`, `app.rs`)**: Replaced the hardcoded `16ms` `WM_TIMER` with an on-demand `FramePacer` + `QpcClock` (`QueryPerformanceCounter` delta-time) driven by native monitor refresh rate (`monitor_refresh_rate_hz_for_window` via `EnumDisplaySettingsW` / `DwmGetCompositionTimingInfo` fallback, clamped `60..=240` Hz, live-updated on `WM_DPICHANGED` / `WM_DISPLAYCHANGE`). Acquires `timeBeginPeriod(1)` and paces frames via `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` strictly while animations are active, then parks on a kernel `Condvar` and calls `timeEndPeriod(1)` immediately at rest (**0% idle CPU**).
+  - Appended immutable `ev_0013 [feat]` node to `seedline`.
+- **Verification**:
+  - `cargo test` passed 53/53 tests with 0 warnings (`seedline-core`: 11; `seedline-ui`: 35 including new `status_toggle_and_slider_animations_converge_and_respect_reduced_motion`, `timeline_card_expand_and_collapse_animation_interpolates_and_settles_to_idle`, `refresh_rate_clamping_and_frame_intervals_cover_60_to_240hz`, and animated height assertions in `variable_event_cards_and_dag_inspector_viewport_compute_cleanly`; `seedline-cli`: 7).
+  - `cargo build --release` succeeded with 0 warnings (`D:\Gemini work\SeedLine\target\release\seedline.exe`, `2,416,640 bytes` / `2.30 MB`; rotated locked previous binary to `target\release\seedline.prev.exe` before linking).
+  - Executed `target\release\seedline.exe event add seedline --type feat` and `project show seedline` confirming `ev_0013 (#13) [feat]` recorded cleanly.
+- **Files Created / Changed**:
+  - `crates/seedline-ui/Cargo.toml`
+  - `crates/seedline-ui/src/{system.rs,layout.rs,anim.rs,renderer.rs,app.rs}`
+  - `.project-log/{events.jsonl,meta.json}`, `DELIVERY.md`
+- **Notes / Open Issues**: No new modules/files were added, so `AGENT_MAP.md` was left unchanged. Previous running binary was rotated to `target\release\seedline.prev.exe`; `dist\` still holds `v1.0.0` artifacts until a new release is cut.

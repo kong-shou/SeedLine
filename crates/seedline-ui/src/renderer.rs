@@ -42,20 +42,24 @@ use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 
 use crate::anim::{lerp, lerp_rgba, subdivide_cubic_bezier, MotionEngine};
 use crate::layout::{
-    compute_detail_view_layout, compute_drawer_regions, compute_event_card_rect,
-    compute_list_view_layout, compute_pill_tip_cap_rect, compute_pill_visual_rect_animated,
-    compute_project_card_rect, compute_settings_view_layout, compute_text_link_rects, PixelRect,
-    PointF, ReadmePreviewSide, RectF, DRAWER_BORDER_WIDTH, DRAWER_RADIUS, README_FOOTER_HEIGHT,
-    README_HEADER_HEIGHT, README_RADIUS,
+    compute_dag_inspector_summary_rect, compute_detail_view_layout, compute_drag_insert_y,
+    compute_drawer_regions, compute_event_card_height_animated, compute_list_view_layout,
+    compute_pill_tip_cap_rect, compute_pill_visual_rect_animated, compute_project_card_rect,
+    compute_settings_view_layout, compute_text_link_rects, compute_variable_event_card_rects,
+    is_event_summary_truncated, PixelRect, PointF, ReadmePreviewSide, RectF, DRAWER_BORDER_WIDTH,
+    DRAWER_RADIUS, EVENT_CARD_GAP, EVENT_CARD_SUMMARY_COLLAPSED_HEIGHT, PROJECT_CARD_HEIGHT,
+    README_CONNECTOR_OVERLAP, README_FOOTER_HEIGHT, README_HEADER_HEIGHT, README_RADIUS,
 };
 use crate::markdown::{flatten_spans, ListMarker, MarkdownDocument, MdBlock, MdSpan};
 use crate::model::{
-    compute_drawer_surface_alphas, event_type_label, format_github_link_text,
-    format_short_timestamp, opacity_to_ratio, readme_delay_ms_to_ratio, readme_lines_to_ratio,
-    status_label, DagLayout, ProjectFilter, ReadmePreviewContent, SettingsSlider, TimelineViewMode,
+    clamp_vertical_scroll, compute_drawer_surface_alphas, event_type_label,
+    format_expanded_event_meta, format_github_link_text, format_readme_delay_label,
+    format_short_timestamp, project_sort_dir_label, project_sort_mode_label, status_label,
+    DagLayout, ProjectFilter, ReadmePreviewContent, SettingsSlider, TimelineViewMode,
     PROJECT_STATUSES,
 };
 use crate::theme::{Rgba, ThemePalette};
+use seedline_core::ProjectSortMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerHoverTarget {
@@ -65,6 +69,8 @@ pub enum DrawerHoverTarget {
     SettingsButton,
     CollapseButton,
     FilterTab(usize),
+    SortModeButton,
+    SortDirButton,
     ProjectCard(usize),
     BackButton,
     StatusTab(usize),
@@ -73,6 +79,7 @@ pub enum DrawerHoverTarget {
     OpenFolderButton,
     OpenGithubButton,
     ViewTab(usize),
+    TimelineEventCard(usize),
     DagNode(usize),
     SettingsBackButton,
     OpacitySlider,
@@ -82,23 +89,37 @@ pub enum DrawerHoverTarget {
     ReadmeLinesSlider,
     SettingsThemeLight,
     SettingsThemeDark,
+    SettingsAutostart,
     SettingsReducedMotion,
     SettingsResetDefaults,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ListDragRenderState {
+    pub from_idx: usize,
+    pub insert_idx: usize,
+    pub current_y_dips: f32,
+    pub grab_offset_y_dips: f32,
 }
 
 pub enum DrawerViewState<'a> {
     List {
         filter: ProjectFilter,
+        sort_mode: ProjectSortMode,
+        sort_desc: bool,
         projects: &'a [&'a ProjectSummary],
         scroll_y: f32,
+        drag: Option<ListDragRenderState>,
     },
     Detail {
         detail: &'a ProjectDetail,
         mode: TimelineViewMode,
         timeline_scroll_y: f32,
+        expanded_event_ids: &'a HashSet<String>,
         dag: &'a DagLayout,
         dag_scroll_x: f32,
         dag_scroll_y: f32,
+        dag_inspector_scroll_y: f32,
         selected_event_index: Option<usize>,
     },
     Settings {
@@ -114,6 +135,15 @@ pub struct DrawerRenderState<'a> {
     pub view: DrawerViewState<'a>,
     pub toast: Option<&'a str>,
     pub motion: &'a MotionEngine,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VerticalEventMetric {
+    pub event_index: usize,
+    pub card_height: f32,
+    pub summary_height: f32,
+    pub truncated: bool,
+    pub expand_progress: f32,
 }
 
 pub struct Renderer {
@@ -556,16 +586,22 @@ impl Renderer {
                 match &state.view {
                     DrawerViewState::List {
                         filter,
+                        sort_mode,
+                        sort_desc,
                         projects,
                         scroll_y,
+                        drag,
                     } => {
                         self.draw_project_list_view(
                             regions.body,
                             palette,
                             card_alpha,
                             *filter,
+                            *sort_mode,
+                            *sort_desc,
                             projects,
                             *scroll_y,
+                            *drag,
                             state.hover,
                             state.motion,
                             body_xform,
@@ -575,9 +611,11 @@ impl Renderer {
                         detail,
                         mode,
                         timeline_scroll_y,
+                        expanded_event_ids,
                         dag,
                         dag_scroll_x,
                         dag_scroll_y,
+                        dag_inspector_scroll_y,
                         selected_event_index,
                     } => {
                         self.draw_project_detail_view(
@@ -587,9 +625,11 @@ impl Renderer {
                             detail,
                             *mode,
                             *timeline_scroll_y,
+                            expanded_event_ids,
                             dag,
                             *dag_scroll_x,
                             *dag_scroll_y,
+                            *dag_inspector_scroll_y,
                             *selected_event_index,
                             state.hover,
                             state.motion,
@@ -608,6 +648,7 @@ impl Renderer {
                             *active_slider,
                             *scroll_y,
                             state.hover,
+                            state.motion,
                         )?;
                     }
                 }
@@ -1730,7 +1771,7 @@ impl Renderer {
                 return Ok(());
             }
 
-            let pad = 6.0;
+            let pad = README_CONNECTOR_OVERLAP;
             let (p_card, p_drawer) = match side {
                 ReadmePreviewSide::Left => (
                     PointF { x: pad, y: card_anchor_y_dips },
@@ -1741,27 +1782,41 @@ impl Renderer {
                     PointF { x: pad, y: drawer_anchor_y_dips },
                 ),
             };
-            let mid_x = (p_card.x + p_drawer.x) * 0.5;
-            let curve = self.build_vine_path(
-                p_card,
-                &[(
-                    PointF { x: mid_x, y: p_card.y },
-                    PointF { x: mid_x, y: p_drawer.y },
-                    p_drawer,
-                )],
-            )?;
+            let dx = p_drawer.x - p_card.x;
+            let cp1 = PointF {
+                x: p_card.x + dx * 0.55,
+                y: p_card.y,
+            };
+            let cp2 = PointF {
+                x: p_drawer.x - dx * 0.55,
+                y: p_drawer.y,
+            };
+            let curve = self.build_vine_path(p_card, &[(cp1, cp2, p_drawer)])?;
+            let mid_pt = PointF {
+                x: (p_card.x + p_drawer.x) * 0.5,
+                y: (p_card.y + p_drawer.y) * 0.5,
+            };
 
             let glow_b = self.brush(palette.primary.with_alpha(0.28 * alpha))?;
             let line_b = self.brush(palette.gold.with_alpha(0.95 * alpha))?;
             let dot_fill = self.brush(palette.primary.with_alpha(alpha))?;
             let dot_ring = self.brush(palette.gold.with_alpha(alpha))?;
             let ear_fill = self.brush(palette.gold.with_alpha(alpha))?;
+            let mid_bead = self.brush(palette.gold.with_alpha(0.92 * alpha))?;
 
             unsafe {
                 self.dc_target
                     .DrawGeometry(&curve, &glow_b, 3.6, &self.round_stroke);
                 self.dc_target
                     .DrawGeometry(&curve, &line_b, 1.7, &self.round_stroke);
+
+                // Subtle antique-gold midpoint bead on the S-curve inflection point
+                let mid_dot = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: mid_pt.x, y: mid_pt.y },
+                    radiusX: 1.9,
+                    radiusY: 1.9,
+                };
+                self.dc_target.FillEllipse(&mid_dot, &mid_bead);
 
                 // Card-edge gold connection ear
                 let card_dot = D2D1_ELLIPSE {
@@ -1783,6 +1838,76 @@ impl Renderer {
 
             Ok(())
         })
+    }
+
+    /// Measures the exact wrapped DIP height of body text (`fmt_body_top`) for event summaries.
+    pub fn measure_body_text_height(&self, text: &str, max_width: f32) -> f32 {
+        self.measure_wrapped_text_height(text, &self.fmt_body_top, max_width)
+    }
+
+    /// Measures the exact wrapped DIP height of secondary metadata text (`fmt_node_summary`).
+    pub fn measure_node_summary_height(&self, text: &str, max_width: f32) -> f32 {
+        self.measure_wrapped_text_height(text, &self.fmt_node_summary, max_width)
+    }
+
+    fn measure_wrapped_text_height(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        max_width: f32,
+    ) -> f32 {
+        let max_w = max_width.max(16.0);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return 0.0;
+        }
+        unsafe {
+            if let Ok(layout) =
+                self.dwrite_factory
+                    .CreateTextLayout(&wide, format, max_w, 16000.0)
+            {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    return metrics.height.max(0.0) + 2.0;
+                }
+            }
+        }
+        0.0
+    }
+
+    /// Computes per-event vertical timeline heights and truncation states in display order
+    /// (reverse chronological) so hit-testing, scroll clamping, and rendering stay 100% in sync.
+    pub fn compute_vertical_timeline_metrics(
+        &self,
+        viewport: RectF,
+        events: &[TimelineEvent],
+        expanded_ids: &HashSet<String>,
+        motion: &MotionEngine,
+    ) -> Vec<VerticalEventMetric> {
+        let text_w = (viewport.width() - 22.0 - 20.0).max(20.0);
+        let mut metrics = Vec::with_capacity(events.len());
+        for (event_index, ev) in events.iter().enumerate().rev() {
+            let summary_height = self.measure_body_text_height(&ev.summary, text_w);
+            let truncated = is_event_summary_truncated(summary_height);
+            let expanded = expanded_ids.contains(&ev.id);
+            let expand_progress = motion.event_expand_progress(&ev.id, expanded);
+            let meta_height = if expand_progress > 1e-4 {
+                let meta_text = format_expanded_event_meta(ev);
+                self.measure_node_summary_height(&meta_text, text_w)
+            } else {
+                0.0
+            };
+            let card_height =
+                compute_event_card_height_animated(expand_progress, summary_height, meta_height);
+            metrics.push(VerticalEventMetric {
+                event_index,
+                card_height,
+                summary_height,
+                truncated,
+                expand_progress,
+            });
+        }
+        metrics
     }
 
     /// Measures the exact rendered DIP width of a single-line `fmt_small` string via DirectWrite
@@ -1816,8 +1941,11 @@ impl Renderer {
         palette: ThemePalette,
         card_alpha: f32,
         active_filter: ProjectFilter,
+        sort_mode: ProjectSortMode,
+        sort_desc: bool,
         projects: &[&ProjectSummary],
         scroll_y: f32,
+        drag: Option<ListDragRenderState>,
         hover: DrawerHoverTarget,
         motion: &MotionEngine,
         base_xform: Matrix3x2,
@@ -1879,6 +2007,66 @@ impl Renderer {
             self.draw_text(filter.label(), &self.fmt_badge, tab_rect, text_color)?;
         }
 
+        // Compact sort bar: count + long-press hint on left, sort mode + direction buttons on right
+        let hint_text = if drag.is_some() {
+            "松开保存自定义顺序 · Esc 取消".to_string()
+        } else if projects.len() >= 2 {
+            format!("共 {} 项 · 长按卡片拖拽排序", projects.len())
+        } else {
+            format!("共 {} 项", projects.len())
+        };
+        let hint_rect = RectF::new(
+            layout.sort_bar.left + 2.0,
+            layout.sort_bar.top,
+            (layout.sort_mode_button.left - 8.0).max(layout.sort_bar.left + 40.0),
+            layout.sort_bar.bottom,
+        );
+        self.draw_text(
+            &hint_text,
+            &self.fmt_small,
+            hint_rect,
+            if drag.is_some() {
+                palette.gold_deep
+            } else {
+                palette.text_subtle
+            },
+        )?;
+
+        let is_custom = sort_mode == ProjectSortMode::Custom;
+        let mode_hov = hover == DrawerHoverTarget::SortModeButton;
+        let mode_label = format!("排序：{}", project_sort_mode_label(sort_mode));
+        let (mode_bg, mode_border, mode_fg) = if mode_hov {
+            (palette.surface_hover, palette.gold, palette.gold_deep)
+        } else if is_custom {
+            (palette.primary_soft, palette.primary, palette.primary)
+        } else {
+            (
+                palette.surface_2.with_alpha(card_alpha),
+                palette.border,
+                palette.text_muted,
+            )
+        };
+        self.draw_sort_chip(layout.sort_mode_button, &mode_label, mode_bg, mode_border, mode_fg)?;
+
+        let dir_hov = hover == DrawerHoverTarget::SortDirButton;
+        let dir_label = project_sort_dir_label(sort_mode, sort_desc);
+        let (dir_bg, dir_border, dir_fg) = if is_custom {
+            (
+                palette.surface.with_alpha((card_alpha * 0.85).clamp(0.15, 0.85)),
+                palette.border.with_alpha(0.75),
+                palette.text_subtle,
+            )
+        } else if dir_hov {
+            (palette.surface_hover, palette.gold, palette.gold_deep)
+        } else {
+            (
+                palette.surface_2.with_alpha(card_alpha),
+                palette.border,
+                palette.text_muted,
+            )
+        };
+        self.draw_sort_chip(layout.sort_dir_button, dir_label, dir_bg, dir_border, dir_fg)?;
+
         // Scrollable project cards viewport
         unsafe {
             self.dc_target.PushAxisAlignedClip(
@@ -1914,6 +2102,7 @@ impl Renderer {
                 return Ok(());
             }
 
+            // Pass 1: Non-dragged cards & placeholder for source slot
             for (idx, item) in projects.iter().enumerate() {
                 let card = compute_project_card_rect(layout.list_viewport, idx, scroll_y);
                 if card.bottom < layout.list_viewport.top || card.top > layout.list_viewport.bottom
@@ -1921,108 +2110,127 @@ impl Renderer {
                     continue;
                 }
 
-                let hover_t = motion.card_hover_progress(idx);
-                let press_scale = motion.card_scale(idx);
-                let card_cx = (card.left + card.right) * 0.5;
-                let card_cy = (card.top + card.bottom) * 0.5;
-
-                if (press_scale - 1.0).abs() > 1e-4 {
-                    let xf = mat_mul(mat_scale_about(press_scale, card_cx, card_cy), base_xform);
+                if drag.is_some_and(|d| d.from_idx == idx) {
+                    let ph_rr = D2D1_ROUNDED_RECT {
+                        rect: card.to_d2d(),
+                        radiusX: 12.0,
+                        radiusY: 12.0,
+                    };
+                    let ph_bg = self.brush(
+                        palette.surface_2.with_alpha((card_alpha * 0.42).clamp(0.10, 0.42)),
+                    )?;
+                    let ph_border = self.brush(palette.gold.with_alpha(0.55))?;
                     unsafe {
-                        self.dc_target.SetTransform(&xf);
+                        self.dc_target.FillRoundedRectangle(&ph_rr, &ph_bg);
+                        self.dc_target.DrawRoundedRectangle(
+                            &ph_rr,
+                            &ph_border,
+                            1.1,
+                            Some(&self.dashed_stroke),
+                        );
                     }
+                    continue;
                 }
 
-                let card_rr = D2D1_ROUNDED_RECT {
-                    rect: card.to_d2d(),
-                    radiusX: 12.0,
-                    radiusY: 12.0,
+                let hover_t = if drag.is_some() {
+                    0.0
+                } else {
+                    motion.card_hover_progress(idx)
                 };
-                let bg = self.brush(lerp_rgba(
-                    palette.surface.with_alpha(card_alpha),
-                    palette.surface_hover.with_alpha((card_alpha + 0.10).min(0.96)),
+                let press_scale = if drag.is_some() {
+                    1.0
+                } else {
+                    motion.card_scale(idx)
+                };
+                self.draw_project_card(
+                    card,
+                    item,
+                    palette,
+                    card_alpha,
                     hover_t,
-                ))?;
-                let card_border = self.brush(lerp_rgba(palette.border, palette.gold, hover_t))?;
+                    press_scale,
+                    false,
+                    base_xform,
+                )?;
+            }
 
-                unsafe {
-                    self.dc_target.FillRoundedRectangle(&card_rr, &bg);
-                    self.dc_target.DrawRoundedRectangle(
-                        &card_rr,
-                        &card_border,
-                        lerp(1.0, 1.45, hover_t),
-                        None,
+            // Pass 2: Insertion bar + elevated floating dragged card
+            if let Some(d) = drag {
+                if let Some(drag_item) = projects.get(d.from_idx) {
+                    let raw_y = compute_drag_insert_y(
+                        layout.list_viewport,
+                        d.insert_idx,
+                        projects.len(),
+                        scroll_y,
                     );
-                }
-
-                // Row 1: Project Name + Status Badge + Node Count Pill + Right Arrow (+3px on hover)
-                let (st_fg, st_bg) = status_colors(item.project.status, palette);
-                let badge_w = 50.0;
-                let count_w = 54.0;
-                let arrow_x = card.right - 17.0 + 3.0 * hover_t;
-
-                let count_rect = RectF::from_xywh(card.right - 27.0 - count_w, card.top + 10.0, count_w, 20.0);
-                let status_rect = RectF::from_xywh(count_rect.left - 6.0 - badge_w, card.top + 10.0, badge_w, 20.0);
-                let name_rect = RectF::new(
-                    card.left + 12.0,
-                    card.top + 8.0,
-                    (status_rect.left - 6.0).max(card.left + 40.0),
-                    card.top + 32.0,
-                );
-
-                self.draw_text(&item.project.name, &self.fmt_card_title, name_rect, palette.text)?;
-                self.draw_pill_badge(status_rect, status_label(item.project.status), st_fg, st_bg)?;
-                self.draw_pill_badge(
-                    count_rect,
-                    &format!("{} 节点", item.event_count),
-                    palette.gold_deep,
-                    palette.gold_soft,
-                )?;
-                self.draw_text(
-                    "›",
-                    &self.fmt_card_title,
-                    RectF::from_xywh(arrow_x - 4.0, card.top + 8.0, 14.0, 24.0),
-                    lerp_rgba(palette.text_subtle, palette.gold_deep, hover_t),
-                )?;
-
-                // Row 2: Latest harness + session label
-                let maintainer = format!(
-                    "{} · {}",
-                    item.project.last_harness, item.project.last_session
-                );
-                let maint_rect = RectF::new(card.left + 12.0, card.top + 36.0, card.right - 12.0, card.top + 56.0);
-                self.draw_text(&maintainer, &self.fmt_small, maint_rect, palette.text_muted)?;
-
-                // Row 3: Slug / Missing Path warning + Updated timestamp
-                let left_meta = if item.path_exists {
-                    format!("id: {}", item.project.id)
-                } else {
-                    format!("id: {} · 路径缺失", item.project.id)
-                };
-                let left_color = if item.path_exists {
-                    palette.text_subtle
-                } else {
-                    palette.fix
-                };
-                let time_text = format_short_timestamp(&item.project.updated_at);
-                let mid = (card.left + card.right) * 0.56;
-                self.draw_text(
-                    &left_meta,
-                    &self.fmt_small,
-                    RectF::new(card.left + 12.0, card.top + 60.0, mid, card.bottom - 8.0),
-                    left_color,
-                )?;
-                self.draw_text(
-                    &time_text,
-                    &self.fmt_small_right,
-                    RectF::new(mid, card.top + 60.0, card.right - 12.0, card.bottom - 8.0),
-                    palette.text_subtle,
-                )?;
-
-                if (press_scale - 1.0).abs() > 1e-4 {
-                    unsafe {
-                        self.dc_target.SetTransform(&base_xform);
+                    let line_y = raw_y.clamp(
+                        layout.list_viewport.top + 2.0,
+                        layout.list_viewport.bottom - 2.0,
+                    );
+                    let show_bar = d.insert_idx != d.from_idx && d.insert_idx != d.from_idx + 1;
+                    if show_bar {
+                        let glow_b = self.brush(palette.primary.with_alpha(0.28))?;
+                        let line_b = self.brush(palette.gold)?;
+                        unsafe {
+                            self.dc_target.DrawLine(
+                                D2D_POINT_2F {
+                                    x: layout.list_viewport.left + 8.0,
+                                    y: line_y,
+                                },
+                                D2D_POINT_2F {
+                                    x: layout.list_viewport.right - 8.0,
+                                    y: line_y,
+                                },
+                                &glow_b,
+                                4.5,
+                                &self.round_stroke,
+                            );
+                            self.dc_target.DrawLine(
+                                D2D_POINT_2F {
+                                    x: layout.list_viewport.left + 8.0,
+                                    y: line_y,
+                                },
+                                D2D_POINT_2F {
+                                    x: layout.list_viewport.right - 8.0,
+                                    y: line_y,
+                                },
+                                &line_b,
+                                2.0,
+                                &self.round_stroke,
+                            );
+                        }
+                        for dx in [
+                            layout.list_viewport.left + 6.0,
+                            layout.list_viewport.right - 6.0,
+                        ] {
+                            if let Ok(diamond) = self.build_diamond_path(dx, line_y, 3.6) {
+                                unsafe {
+                                    self.dc_target.FillGeometry(&diamond, &line_b, None);
+                                }
+                            }
+                        }
                     }
+
+                    let max_top = (layout.list_viewport.bottom - PROJECT_CARD_HEIGHT + 2.0)
+                        .max(layout.list_viewport.top - 2.0);
+                    let float_top = (d.current_y_dips - d.grab_offset_y_dips)
+                        .clamp(layout.list_viewport.top - 2.0, max_top);
+                    let float_card = RectF::new(
+                        layout.list_viewport.left,
+                        float_top,
+                        layout.list_viewport.right,
+                        float_top + PROJECT_CARD_HEIGHT,
+                    );
+                    self.draw_project_card(
+                        float_card,
+                        drag_item,
+                        palette,
+                        (card_alpha + 0.16).min(0.98),
+                        1.0,
+                        1.018,
+                        true,
+                        base_xform,
+                    )?;
                 }
             }
 
@@ -2036,6 +2244,185 @@ impl Renderer {
         draw_res
     }
 
+    fn draw_sort_chip(
+        &self,
+        rect: RectF,
+        label: &str,
+        bg: Rgba,
+        border: Rgba,
+        fg: Rgba,
+    ) -> Result<(), String> {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect.to_d2d(),
+            radiusX: 7.0,
+            radiusY: 7.0,
+        };
+        let bg_b = self.brush(bg)?;
+        let bd_b = self.brush(border)?;
+        unsafe {
+            self.dc_target.FillRoundedRectangle(&rr, &bg_b);
+            self.dc_target.DrawRoundedRectangle(&rr, &bd_b, 1.0, None);
+        }
+        self.draw_text(label, &self.fmt_badge, rect, fg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_project_card(
+        &self,
+        card: RectF,
+        item: &ProjectSummary,
+        palette: ThemePalette,
+        card_alpha: f32,
+        hover_t: f32,
+        press_scale: f32,
+        is_dragging: bool,
+        base_xform: Matrix3x2,
+    ) -> Result<(), String> {
+        let card_cx = (card.left + card.right) * 0.5;
+        let card_cy = (card.top + card.bottom) * 0.5;
+
+        if (press_scale - 1.0).abs() > 1e-4 {
+            let xf = mat_mul(mat_scale_about(press_scale, card_cx, card_cy), base_xform);
+            unsafe {
+                self.dc_target.SetTransform(&xf);
+            }
+        }
+
+        let card_rr = D2D1_ROUNDED_RECT {
+            rect: card.to_d2d(),
+            radiusX: 12.0,
+            radiusY: 12.0,
+        };
+        let bg = self.brush(lerp_rgba(
+            palette.surface.with_alpha(card_alpha),
+            palette.surface_hover.with_alpha((card_alpha + 0.10).min(0.98)),
+            hover_t,
+        ))?;
+        let card_border = self.brush(if is_dragging {
+            palette.gold
+        } else {
+            lerp_rgba(palette.border, palette.gold, hover_t)
+        })?;
+
+        unsafe {
+            self.dc_target.FillRoundedRectangle(&card_rr, &bg);
+            self.dc_target.DrawRoundedRectangle(
+                &card_rr,
+                &card_border,
+                if is_dragging {
+                    1.65
+                } else {
+                    lerp(1.0, 1.45, hover_t)
+                },
+                None,
+            );
+        }
+
+        // Subtle 2x3 dot grip on left edge communicating long-press drag reorder
+        let grip_color = if is_dragging {
+            palette.gold
+        } else {
+            lerp_rgba(palette.border_strong.with_alpha(0.65), palette.gold, hover_t)
+        };
+        let grip_b = self.brush(grip_color)?;
+        let grip_cx = card.left + 8.0;
+        let grip_cy = (card.top + card.bottom) * 0.5;
+        unsafe {
+            for dx in [-1.8_f32, 1.8_f32] {
+                for dy in [-5.0_f32, 0.0_f32, 5.0_f32] {
+                    let dot = D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: grip_cx + dx,
+                            y: grip_cy + dy,
+                        },
+                        radiusX: 1.05,
+                        radiusY: 1.05,
+                    };
+                    self.dc_target.FillEllipse(&dot, &grip_b);
+                }
+            }
+        }
+
+        // Row 1: Project Name + Status Badge + Node Count Pill + Right Arrow (+3px on hover)
+        let text_left = card.left + 18.0;
+        let (st_fg, st_bg) = status_colors(item.project.status, palette);
+        let badge_w = 50.0;
+        let count_w = 54.0;
+        let arrow_x = card.right - 17.0 + 3.0 * hover_t;
+
+        let count_rect =
+            RectF::from_xywh(card.right - 27.0 - count_w, card.top + 10.0, count_w, 20.0);
+        let status_rect =
+            RectF::from_xywh(count_rect.left - 6.0 - badge_w, card.top + 10.0, badge_w, 20.0);
+        let name_rect = RectF::new(
+            text_left,
+            card.top + 8.0,
+            (status_rect.left - 6.0).max(text_left + 40.0),
+            card.top + 32.0,
+        );
+
+        self.draw_text(
+            &item.project.name,
+            &self.fmt_card_title,
+            name_rect,
+            palette.text,
+        )?;
+        self.draw_pill_badge(status_rect, status_label(item.project.status), st_fg, st_bg)?;
+        self.draw_pill_badge(
+            count_rect,
+            &format!("{} 节点", item.event_count),
+            palette.gold_deep,
+            palette.gold_soft,
+        )?;
+        self.draw_text(
+            "›",
+            &self.fmt_card_title,
+            RectF::from_xywh(arrow_x - 4.0, card.top + 8.0, 14.0, 24.0),
+            lerp_rgba(palette.text_subtle, palette.gold_deep, hover_t),
+        )?;
+
+        // Row 2: Latest harness + session label
+        let maintainer = format!(
+            "{} · {}",
+            item.project.last_harness, item.project.last_session
+        );
+        let maint_rect = RectF::new(text_left, card.top + 36.0, card.right - 12.0, card.top + 56.0);
+        self.draw_text(&maintainer, &self.fmt_small, maint_rect, palette.text_muted)?;
+
+        // Row 3: Slug / Missing Path warning + Updated timestamp
+        let left_meta = if item.path_exists {
+            format!("id: {}", item.project.id)
+        } else {
+            format!("id: {} · 路径缺失", item.project.id)
+        };
+        let left_color = if item.path_exists {
+            palette.text_subtle
+        } else {
+            palette.fix
+        };
+        let time_text = format_short_timestamp(&item.project.updated_at);
+        let mid = (text_left + card.right) * 0.56;
+        self.draw_text(
+            &left_meta,
+            &self.fmt_small,
+            RectF::new(text_left, card.top + 60.0, mid, card.bottom - 8.0),
+            left_color,
+        )?;
+        self.draw_text(
+            &time_text,
+            &self.fmt_small_right,
+            RectF::new(mid, card.top + 60.0, card.right - 12.0, card.bottom - 8.0),
+            palette.text_subtle,
+        )?;
+
+        if (press_scale - 1.0).abs() > 1e-4 {
+            unsafe {
+                self.dc_target.SetTransform(&base_xform);
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_project_detail_view(
         &self,
@@ -2045,9 +2432,11 @@ impl Renderer {
         detail: &ProjectDetail,
         mode: TimelineViewMode,
         timeline_scroll_y: f32,
+        expanded_event_ids: &HashSet<String>,
         dag: &DagLayout,
         dag_scroll_x: f32,
         dag_scroll_y: f32,
+        dag_inspector_scroll_y: f32,
         selected_event_index: Option<usize>,
         hover: DrawerHoverTarget,
         motion: &MotionEngine,
@@ -2105,13 +2494,23 @@ impl Renderer {
             }
         }
 
-        let st_pill = interpolate_tab_rect(&layout.status_tabs, motion.status_pos.value);
+        let pos = motion
+            .status_pos
+            .value
+            .clamp(0.0, (PROJECT_STATUSES.len() - 1) as f32);
+        let st_pill = interpolate_tab_rect(&layout.status_tabs, pos);
         let st_pill_rr = D2D1_ROUNDED_RECT {
             rect: st_pill.to_d2d(),
             radiusX: 6.0,
             radiusY: 6.0,
         };
-        let (active_st_fg, active_st_bg) = status_colors(p.status, palette);
+        let lo = (pos.floor() as usize).min(PROJECT_STATUSES.len() - 1);
+        let hi = (pos.ceil() as usize).min(PROJECT_STATUSES.len() - 1);
+        let frac = (pos - lo as f32).clamp(0.0, 1.0);
+        let (fg_a, bg_a) = status_colors(PROJECT_STATUSES[lo], palette);
+        let (fg_b, bg_b) = status_colors(PROJECT_STATUSES[hi], palette);
+        let active_st_fg = lerp_rgba(fg_a, fg_b, frac);
+        let active_st_bg = lerp_rgba(bg_a, bg_b, frac);
         let st_fill_b = self.brush(active_st_bg)?;
         let st_border_b = self.brush(active_st_fg)?;
         unsafe {
@@ -2122,12 +2521,9 @@ impl Renderer {
 
         for (i, status) in PROJECT_STATUSES.iter().enumerate() {
             let tab_rect = layout.status_tabs[i];
-            let selected = *status == p.status;
-            let fg = if selected {
-                active_st_fg
-            } else {
-                palette.text_muted
-            };
+            let weight = (1.0 - (pos - i as f32).abs()).clamp(0.0, 1.0);
+            let (tab_fg, _) = status_colors(*status, palette);
+            let fg = lerp_rgba(palette.text_muted, tab_fg, weight);
             self.draw_text(status_label(*status), &self.fmt_badge, tab_rect, fg)?;
         }
 
@@ -2307,6 +2703,9 @@ impl Renderer {
                     card_alpha,
                     &detail.events,
                     timeline_scroll_y,
+                    expanded_event_ids,
+                    hover,
+                    motion,
                 )?;
             }
             TimelineViewMode::BranchDag => {
@@ -2319,6 +2718,7 @@ impl Renderer {
                     dag,
                     dag_scroll_x,
                     dag_scroll_y,
+                    dag_inspector_scroll_y,
                     selected_event_index,
                     hover,
                     motion,
@@ -2330,6 +2730,7 @@ impl Renderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_vertical_timeline(
         &self,
         viewport: RectF,
@@ -2337,8 +2738,10 @@ impl Renderer {
         card_alpha: f32,
         events: &[TimelineEvent],
         scroll_y: f32,
+        expanded_event_ids: &HashSet<String>,
+        hover: DrawerHoverTarget,
+        motion: &MotionEngine,
     ) -> Result<(), String> {
-        let border_brush = self.brush(palette.border)?;
         let trunk_brush = self.brush(palette.border_strong)?;
         let gold_brush = self.brush(palette.gold)?;
 
@@ -2358,19 +2761,27 @@ impl Renderer {
                 return Ok(());
             }
 
+            let metrics =
+                self.compute_vertical_timeline_metrics(viewport, events, expanded_event_ids, motion);
+            let heights: Vec<f32> = metrics.iter().map(|m| m.card_height).collect();
+            let (slots, _) = compute_variable_event_card_rects(viewport, &heights, scroll_y);
+
             let trunk_x = viewport.left + 10.0;
-            let total = events.len();
-            for (display_idx, ev) in events.iter().rev().enumerate() {
-                let slot = compute_event_card_rect(viewport, display_idx, scroll_y);
+            let total = metrics.len();
+            for (display_idx, (metric, &slot)) in metrics.iter().zip(slots.iter()).enumerate() {
                 if slot.bottom < viewport.top || slot.top > viewport.bottom {
                     continue;
                 }
+
+                let ev = &events[metric.event_index];
+                let is_hovered = hover == DrawerHoverTarget::TimelineEventCard(metric.event_index);
+                let expand_t = metric.expand_progress.clamp(0.0, 1.0);
 
                 let node_y = slot.top + 18.0;
                 unsafe {
                     if display_idx > 0 {
                         self.dc_target.DrawLine(
-                            D2D_POINT_2F { x: trunk_x, y: slot.top - 8.0 },
+                            D2D_POINT_2F { x: trunk_x, y: slot.top - EVENT_CARD_GAP },
                             D2D_POINT_2F { x: trunk_x, y: node_y - 6.0 },
                             &trunk_brush,
                             1.6,
@@ -2380,7 +2791,7 @@ impl Renderer {
                     if display_idx + 1 < total {
                         self.dc_target.DrawLine(
                             D2D_POINT_2F { x: trunk_x, y: node_y + 6.0 },
-                            D2D_POINT_2F { x: trunk_x, y: slot.bottom + 8.0 },
+                            D2D_POINT_2F { x: trunk_x, y: slot.bottom + EVENT_CARD_GAP },
                             &trunk_brush,
                             1.6,
                             None,
@@ -2403,59 +2814,184 @@ impl Renderer {
                     radiusX: 11.0,
                     radiusY: 11.0,
                 };
-                let bg = self.brush(palette.surface.with_alpha(card_alpha))?;
+                let bg_color = if is_hovered {
+                    palette.surface_hover.with_alpha((card_alpha + 0.08).min(0.96))
+                } else {
+                    palette.surface.with_alpha(card_alpha)
+                };
+                let bg = self.brush(bg_color)?;
+                let (card_border_color, card_border_w) = if is_hovered {
+                    (palette.gold, 1.3)
+                } else {
+                    (
+                        lerp_rgba(palette.border, palette.gold.with_alpha(0.72), expand_t),
+                        lerp(1.0, 1.15, expand_t),
+                    )
+                };
+                let card_border = self.brush(card_border_color)?;
                 unsafe {
                     self.dc_target.FillRoundedRectangle(&card_rr, &bg);
-                    self.dc_target
-                        .DrawRoundedRectangle(&card_rr, &border_brush, 1.0, None);
+                    self.dc_target.DrawRoundedRectangle(
+                        &card_rr,
+                        &card_border,
+                        card_border_w,
+                        None,
+                    );
                 }
 
-                let badge_rect = RectF::from_xywh(card.left + 10.0, card.top + 8.0, 44.0, 18.0);
-                self.draw_pill_badge(badge_rect, event_type_label(ev.event_type), ty_text, ty_soft)?;
-
-                let id_branch = format!("{} · {}", ev.id, ev.branch);
-                self.draw_text(
-                    &id_branch,
-                    &self.fmt_small,
-                    RectF::new(badge_rect.right + 6.0, card.top + 8.0, card.right - 98.0, card.top + 26.0),
-                    palette.text_muted,
-                )?;
-                self.draw_text(
-                    &format_short_timestamp(&ev.ts),
-                    &self.fmt_small_right,
-                    RectF::new(card.right - 102.0, card.top + 8.0, card.right - 10.0, card.top + 26.0),
-                    palette.text_subtle,
-                )?;
-
-                self.draw_text(
-                    &ev.summary,
-                    &self.fmt_body_top,
-                    RectF::new(card.left + 10.0, card.top + 29.0, card.right - 10.0, card.bottom - 22.0),
-                    palette.text,
-                )?;
-
-                let mut meta_parts = vec![format!("{} · {}", ev.harness, ev.session)];
-                if let Some(ref ref_id) = ev.ref_node_id {
-                    meta_parts.push(format!("修正↳{ref_id}"));
+                // Clip card interior strictly to animated card bounds so expanding/collapsing never bleeds
+                let card_clip = RectF::new(
+                    card.left + 1.0,
+                    card.top + 1.0,
+                    (card.right - 1.0).max(card.left + 1.0),
+                    (card.bottom - 1.0).max(card.top + 1.0),
+                );
+                unsafe {
+                    self.dc_target.PushAxisAlignedClip(
+                        &card_clip.to_d2d(),
+                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    );
                 }
-                if let Some(ref tag) = ev.tag {
-                    meta_parts.push(format!("tag:{tag}"));
-                } else if let Some(ref hash) = ev.commit_hash {
-                    let short = if hash.len() > 7 { &hash[..7] } else { hash };
-                    meta_parts.push(format!("#{short}"));
+
+                let card_draw_res = (|| -> Result<(), String> {
+                    let badge_rect = RectF::from_xywh(card.left + 10.0, card.top + 8.0, 44.0, 18.0);
+                    self.draw_pill_badge(badge_rect, event_type_label(ev.event_type), ty_text, ty_soft)?;
+
+                    let id_branch = format!("{} · {}", ev.id, ev.branch);
+                    self.draw_text(
+                        &id_branch,
+                        &self.fmt_small,
+                        RectF::new(badge_rect.right + 6.0, card.top + 8.0, card.right - 98.0, card.top + 26.0),
+                        palette.text_muted,
+                    )?;
+                    self.draw_text(
+                        &format_short_timestamp(&ev.ts),
+                        &self.fmt_small_right,
+                        RectF::new(card.right - 102.0, card.top + 8.0, card.right - 10.0, card.top + 26.0),
+                        palette.text_subtle,
+                    )?;
+
+                    let full_summary_h = metric.summary_height.max(EVENT_CARD_SUMMARY_COLLAPSED_HEIGHT);
+                    let footer_top = (card.bottom - 22.0).max(card.top + 29.0);
+                    let summary_clip_bottom = (card.top + 29.0 + full_summary_h + 2.0).min(footer_top);
+                    self.draw_text(
+                        &ev.summary,
+                        &self.fmt_body_top,
+                        RectF::new(card.left + 10.0, card.top + 29.0, card.right - 10.0, summary_clip_bottom),
+                        palette.text,
+                    )?;
+
+                    // Smoothly reveal divider & expanded metadata as card height opens
+                    if expand_t > 0.02 {
+                        let reveal_alpha = ((expand_t - 0.12) / 0.88).clamp(0.0, 1.0);
+                        let div_y = card.top + 29.0 + full_summary_h + 4.5;
+                        if reveal_alpha > 0.01 && div_y < footer_top - 2.0 {
+                            let div_brush =
+                                self.brush(palette.border.with_alpha(0.65 * reveal_alpha))?;
+                            unsafe {
+                                self.dc_target.DrawLine(
+                                    D2D_POINT_2F { x: card.left + 10.0, y: div_y },
+                                    D2D_POINT_2F { x: card.right - 10.0, y: div_y },
+                                    &div_brush,
+                                    0.9,
+                                    None,
+                                );
+                            }
+
+                            let meta_top = div_y + 5.5;
+                            if footer_top > meta_top + 2.0 {
+                                let full_meta = format_expanded_event_meta(ev);
+                                let meta_base = if ev.ref_node_id.is_some() {
+                                    palette.fix
+                                } else {
+                                    palette.text_muted
+                                };
+                                self.draw_text(
+                                    &full_meta,
+                                    &self.fmt_node_summary,
+                                    RectF::new(
+                                        card.left + 10.0,
+                                        meta_top,
+                                        card.right - 10.0,
+                                        footer_top,
+                                    ),
+                                    meta_base.with_alpha(meta_base.a * reveal_alpha),
+                                )?;
+                            }
+                        }
+                    }
+
+                    // Cross-fade footer row cleanly between collapsed summary meta and expanded hint
+                    let collapsed_alpha = (1.0 - expand_t * 1.4).clamp(0.0, 1.0);
+                    let expanded_alpha = ((expand_t - 0.30) / 0.70).clamp(0.0, 1.0);
+                    let action_color = if is_hovered {
+                        palette.gold_deep
+                    } else {
+                        palette.primary
+                    };
+
+                    if collapsed_alpha > 0.01 {
+                        let mut meta_parts = vec![format!("{} · {}", ev.harness, ev.session)];
+                        if let Some(ref ref_id) = ev.ref_node_id {
+                            meta_parts.push(format!("修正↳{ref_id}"));
+                        }
+                        if let Some(ref tag) = ev.tag {
+                            meta_parts.push(format!("tag:{tag}"));
+                        } else if let Some(ref hash) = ev.commit_hash {
+                            let short = if hash.len() > 7 { &hash[..7] } else { hash };
+                            meta_parts.push(format!("#{short}"));
+                        }
+                        let footer_line = meta_parts.join("  |  ");
+                        let footer_base = if ev.ref_node_id.is_some() {
+                            palette.fix
+                        } else {
+                            palette.text_subtle
+                        };
+                        let footer_right = if metric.truncated {
+                            card.right - 46.0
+                        } else {
+                            card.right - 10.0
+                        };
+                        self.draw_text(
+                            &footer_line,
+                            &self.fmt_small,
+                            RectF::new(card.left + 10.0, card.bottom - 20.0, footer_right, card.bottom - 5.0),
+                            footer_base.with_alpha(footer_base.a * collapsed_alpha),
+                        )?;
+
+                        if metric.truncated {
+                            self.draw_text(
+                                "展开",
+                                &self.fmt_small_right,
+                                RectF::new(card.right - 46.0, card.bottom - 20.0, card.right - 10.0, card.bottom - 5.0),
+                                action_color.with_alpha(action_color.a * collapsed_alpha),
+                            )?;
+                        }
+                    }
+
+                    if expanded_alpha > 0.01 {
+                        let seq_hint = format!("#{} · 点击卡片收起", ev.seq);
+                        self.draw_text(
+                            &seq_hint,
+                            &self.fmt_small,
+                            RectF::new(card.left + 10.0, card.bottom - 20.0, card.right - 48.0, card.bottom - 5.0),
+                            palette.text_subtle.with_alpha(palette.text_subtle.a * expanded_alpha),
+                        )?;
+                        self.draw_text(
+                            "收起",
+                            &self.fmt_small_right,
+                            RectF::new(card.right - 48.0, card.bottom - 20.0, card.right - 10.0, card.bottom - 5.0),
+                            action_color.with_alpha(action_color.a * expanded_alpha),
+                        )?;
+                    }
+
+                    Ok(())
+                })();
+
+                unsafe {
+                    self.dc_target.PopAxisAlignedClip();
                 }
-                let footer_line = meta_parts.join("  |  ");
-                let footer_color = if ev.ref_node_id.is_some() {
-                    palette.fix
-                } else {
-                    palette.text_subtle
-                };
-                self.draw_text(
-                    &footer_line,
-                    &self.fmt_small,
-                    RectF::new(card.left + 10.0, card.bottom - 20.0, card.right - 10.0, card.bottom - 5.0),
-                    footer_color,
-                )?;
+                card_draw_res?;
             }
 
             Ok(())
@@ -2478,6 +3014,7 @@ impl Renderer {
         dag: &DagLayout,
         scroll_x: f32,
         scroll_y: f32,
+        inspector_scroll_y: f32,
         selected_event_index: Option<usize>,
         hover: DrawerHoverTarget,
         motion: &MotionEngine,
@@ -2790,12 +3327,57 @@ impl Renderer {
                 palette.text_subtle,
             )?;
 
-            self.draw_text(
+            let summary_vp = compute_dag_inspector_summary_rect(inspector);
+            let summary_h = self.measure_body_text_height(&ev.summary, summary_vp.width());
+            let eff_scroll = clamp_vertical_scroll(inspector_scroll_y, summary_h, summary_vp.height());
+
+            unsafe {
+                self.dc_target.PushAxisAlignedClip(
+                    &summary_vp.to_d2d(),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
+            let sum_res = self.draw_text(
                 &ev.summary,
                 &self.fmt_body_top,
-                RectF::new(inspector.left + 10.0, inspector.top + 30.0, inspector.right - 10.0, inspector.bottom - 38.0),
+                RectF::new(
+                    summary_vp.left,
+                    summary_vp.top - eff_scroll,
+                    summary_vp.right,
+                    summary_vp.top - eff_scroll + summary_h.max(summary_vp.height()) + 8.0,
+                ),
                 palette.text,
-            )?;
+            );
+            unsafe {
+                self.dc_target.PopAxisAlignedClip();
+            }
+            sum_res?;
+
+            // Subtle slim scrollbar indicator when summary text overflows the inspector viewport
+            if summary_h > summary_vp.height() + 1.0 {
+                let max_scroll = (summary_h - summary_vp.height()).max(1.0);
+                let frac = (eff_scroll / max_scroll).clamp(0.0, 1.0);
+                let thumb_h = (summary_vp.height() * (summary_vp.height() / summary_h))
+                    .clamp(14.0, summary_vp.height());
+                let thumb_y = summary_vp.top + (summary_vp.height() - thumb_h) * frac;
+                let sb_x = inspector.right - 7.5;
+                let track_rr = D2D1_ROUNDED_RECT {
+                    rect: RectF::from_xywh(sb_x, summary_vp.top, 3.0, summary_vp.height()).to_d2d(),
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                let thumb_rr = D2D1_ROUNDED_RECT {
+                    rect: RectF::from_xywh(sb_x, thumb_y, 3.0, thumb_h).to_d2d(),
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                let track_b = self.brush(palette.border.with_alpha(0.35))?;
+                let thumb_b = self.brush(palette.gold.with_alpha(0.68))?;
+                unsafe {
+                    self.dc_target.FillRoundedRectangle(&track_rr, &track_b);
+                    self.dc_target.FillRoundedRectangle(&thumb_rr, &thumb_b);
+                }
+            }
 
             let parents_str = if ev.parent_ids.is_empty() {
                 "root".to_string()
@@ -2819,7 +3401,7 @@ impl Renderer {
             self.draw_text(
                 &detail_bits.join(" · "),
                 &self.fmt_small,
-                RectF::new(inspector.left + 10.0, inspector.bottom - 34.0, inspector.right - 10.0, inspector.bottom - 8.0),
+                RectF::new(inspector.left + 10.0, inspector.bottom - 27.0, inspector.right - 10.0, inspector.bottom - 6.0),
                 palette.text_muted,
             )?;
         } else {
@@ -2912,9 +3494,10 @@ impl Renderer {
         palette: ThemePalette,
         card_alpha: f32,
         prefs: &UiPreferences,
-        active_slider: Option<SettingsSlider>,
+        _active_slider: Option<SettingsSlider>,
         scroll_y: f32,
         hover: DrawerHoverTarget,
+        motion: &MotionEngine,
     ) -> Result<(), String> {
         let layout = compute_settings_view_layout(body, scroll_y);
         let card_bg = self.brush(palette.surface.with_alpha(card_alpha))?;
@@ -2973,15 +3556,12 @@ impl Renderer {
                 palette.primary,
             )?;
 
-            let op_ratio = opacity_to_ratio(prefs.window_opacity);
-            let op_active = active_slider == Some(SettingsSlider::Opacity)
-                || hover == DrawerHoverTarget::OpacitySlider;
             self.draw_flat_slider(
                 layout.opacity_slider_track,
-                op_ratio,
+                motion.slider_opacity.value,
                 palette.primary,
                 palette,
-                op_active,
+                motion.slider_active_t[0].value,
             )?;
             self.draw_text(
                 "45% – 100% · 调整抽屉与预览分窗通透度，文字保持高对比清晰",
@@ -3034,14 +3614,12 @@ impl Renderer {
                 palette.jade,
             )?;
 
-            let blur_active = active_slider == Some(SettingsSlider::Blur)
-                || hover == DrawerHoverTarget::BlurSlider;
             self.draw_flat_slider(
                 layout.blur_slider_track,
-                prefs.backdrop_blur,
+                motion.slider_blur.value,
                 palette.jade,
                 palette,
-                blur_active,
+                motion.slider_active_t[1].value,
             )?;
             self.draw_text(
                 "0% 关闭 · 实时启用 Windows DWM 背景模糊，不支持时优雅降级",
@@ -3079,70 +3657,47 @@ impl Renderer {
             )?;
 
             let ac_hov = hover == DrawerHoverTarget::SettingsAutoCollapse;
-            let ac_on = prefs.auto_collapse_on_outside_click;
-            self.draw_button(
+            self.draw_toggle_row(
                 layout.btn_auto_collapse,
-                if ac_on {
-                    "点击外部自动收起：开启"
-                } else {
-                    "点击外部自动收起：关闭"
-                },
-                if ac_on {
-                    palette.primary_soft
-                } else if ac_hov {
-                    palette.surface_hover
-                } else {
-                    palette.surface_2.with_alpha(card_alpha)
-                },
-                if ac_on {
-                    palette.primary
-                } else if ac_hov {
-                    palette.gold
-                } else {
-                    palette.border
-                },
-                if ac_on {
-                    palette.primary
-                } else {
-                    palette.text_muted
-                },
+                "点击外部自动收起",
+                motion.toggle_auto_collapse.value,
+                ac_hov,
+                palette,
+                card_alpha,
             )?;
 
-            // README hover delay slider (0.5s – 8.0s)
-            let delay_sec = prefs.readme_preview_delay_ms as f32 / 1000.0;
+            // README hover delay slider (0.0s – 8.0s)
             self.draw_text(
                 "README 悬停延迟",
                 &self.fmt_small,
                 RectF::new(
                     layout.interaction_card.left + 16.0,
                     layout.interaction_card.top + 74.0,
-                    layout.interaction_card.right - 76.0,
+                    layout.interaction_card.right - 110.0,
                     layout.interaction_card.top + 92.0,
                 ),
                 palette.text,
             )?;
             self.draw_text(
-                &format!("{delay_sec:.1}s"),
+                &format_readme_delay_label(prefs.readme_preview_delay_ms),
                 &self.fmt_small_right,
                 RectF::new(
-                    layout.interaction_card.right - 76.0,
+                    layout.interaction_card.right - 110.0,
                     layout.interaction_card.top + 74.0,
                     layout.interaction_card.right - 16.0,
                     layout.interaction_card.top + 92.0,
                 ),
                 palette.gold_deep,
             )?;
-            let delay_active = active_slider == Some(SettingsSlider::ReadmeDelay)
-                || hover == DrawerHoverTarget::ReadmeDelaySlider;
             self.draw_flat_slider(
                 layout.readme_delay_slider_track,
-                readme_delay_ms_to_ratio(prefs.readme_preview_delay_ms),
+                motion.slider_readme_delay.value,
                 palette.gold,
                 palette,
-                delay_active,
+                motion.slider_active_t[2].value,
             )?;
             self.draw_text(
-                "0.5s – 8.0s · 列表卡片悬停触发侧边分窗，Ctrl+滚轮可滚动",
+                "0.0s – 8.0s · 0.0s 为即时触发，Ctrl+滚轮可滚动预览",
                 &self.fmt_small,
                 RectF::new(
                     layout.interaction_card.left + 16.0,
@@ -3176,14 +3731,12 @@ impl Renderer {
                 ),
                 palette.primary,
             )?;
-            let lines_active = active_slider == Some(SettingsSlider::ReadmeLines)
-                || hover == DrawerHoverTarget::ReadmeLinesSlider;
             self.draw_flat_slider(
                 layout.readme_lines_slider_track,
-                readme_lines_to_ratio(prefs.readme_preview_lines),
+                motion.slider_readme_lines.value,
                 palette.primary,
                 palette,
-                lines_active,
+                motion.slider_active_t[3].value,
             )?;
             self.draw_text(
                 "10 – 200 行 · 超出时在分窗底部提示已截断",
@@ -3263,33 +3816,24 @@ impl Renderer {
                 if !is_light { palette.gold_deep } else { palette.text },
             )?;
 
+            let auto_hov = hover == DrawerHoverTarget::SettingsAutostart;
+            self.draw_toggle_row(
+                layout.btn_autostart,
+                "开机自启",
+                motion.toggle_autostart.value,
+                auto_hov,
+                palette,
+                card_alpha,
+            )?;
+
             let rm_hov = hover == DrawerHoverTarget::SettingsReducedMotion;
-            self.draw_button(
+            self.draw_toggle_row(
                 layout.btn_reduced_motion,
-                if prefs.reduced_motion {
-                    "减弱动画：已开"
-                } else {
-                    "减弱动画：关闭"
-                },
-                if prefs.reduced_motion {
-                    palette.primary_soft
-                } else if rm_hov {
-                    palette.surface_hover
-                } else {
-                    palette.surface_2.with_alpha(card_alpha)
-                },
-                if prefs.reduced_motion {
-                    palette.primary
-                } else if rm_hov {
-                    palette.gold
-                } else {
-                    palette.border
-                },
-                if prefs.reduced_motion {
-                    palette.primary
-                } else {
-                    palette.text_muted
-                },
+                "减弱动画",
+                motion.toggle_reduced_motion.value,
+                rm_hov,
+                palette,
+                card_alpha,
             )?;
 
             let reset_hov = hover == DrawerHoverTarget::SettingsResetDefaults;
@@ -3318,15 +3862,96 @@ impl Renderer {
         draw_res
     }
 
+    fn draw_toggle_row(
+        &self,
+        rect: RectF,
+        label: &str,
+        progress: f32,
+        hovered: bool,
+        palette: ThemePalette,
+        card_alpha: f32,
+    ) -> Result<(), String> {
+        let t = progress.clamp(0.0, 1.0);
+        let row_rr = D2D1_ROUNDED_RECT {
+            rect: rect.to_d2d(),
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        let off_bg = if hovered {
+            palette.surface_hover
+        } else {
+            palette.surface_2.with_alpha(card_alpha)
+        };
+        let row_bg_color = lerp_rgba(off_bg, palette.primary_soft.with_alpha((card_alpha + 0.12).min(0.98)), t);
+        let row_border_color = if hovered {
+            lerp_rgba(palette.gold, palette.primary, t)
+        } else {
+            lerp_rgba(palette.border, palette.primary.with_alpha(0.75), t)
+        };
+        let row_bg = self.brush(row_bg_color)?;
+        let row_border = self.brush(row_border_color)?;
+        unsafe {
+            self.dc_target.FillRoundedRectangle(&row_rr, &row_bg);
+            self.dc_target
+                .DrawRoundedRectangle(&row_rr, &row_border, 1.0, None);
+        }
+
+        let track_w = 34.0;
+        let track_h = 18.0;
+        let track_x = (rect.right - 10.0 - track_w).max(rect.left + 8.0);
+        let track_y = rect.top + (rect.height() - track_h) * 0.5;
+        let track_rect = RectF::from_xywh(track_x, track_y, track_w, track_h);
+        let track_rr = D2D1_ROUNDED_RECT {
+            rect: track_rect.to_d2d(),
+            radiusX: track_h * 0.5,
+            radiusY: track_h * 0.5,
+        };
+        let track_fill_color = lerp_rgba(palette.border, palette.primary, t);
+        let track_border_color = lerp_rgba(palette.border_strong, palette.primary, t);
+        let track_fill = self.brush(track_fill_color)?;
+        let track_border = self.brush(track_border_color)?;
+
+        let thumb_r = 6.8;
+        let thumb_min_x = track_rect.left + 2.2 + thumb_r;
+        let thumb_max_x = track_rect.right - 2.2 - thumb_r;
+        let thumb_cx = lerp(thumb_min_x, thumb_max_x, t);
+        let thumb_cy = (track_rect.top + track_rect.bottom) * 0.5;
+        let thumb = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: thumb_cx, y: thumb_cy },
+            radiusX: thumb_r,
+            radiusY: thumb_r,
+        };
+        let thumb_fill = self.brush(palette.surface)?;
+        let thumb_ring = self.brush(lerp_rgba(palette.border_strong, palette.gold, t))?;
+
+        unsafe {
+            self.dc_target.FillRoundedRectangle(&track_rr, &track_fill);
+            self.dc_target
+                .DrawRoundedRectangle(&track_rr, &track_border, 0.9, None);
+            self.dc_target.FillEllipse(&thumb, &thumb_fill);
+            self.dc_target.DrawEllipse(&thumb, &thumb_ring, 1.1, None);
+        }
+
+        let text_color = lerp_rgba(palette.text_muted, palette.primary, t);
+        self.draw_text(
+            label,
+            &self.fmt_small,
+            RectF::new(rect.left + 10.0, rect.top, (track_x - 8.0).max(rect.left + 12.0), rect.bottom),
+            text_color,
+        )?;
+        Ok(())
+    }
+
     fn draw_flat_slider(
         &self,
         track: RectF,
         ratio: f32,
         fill_color: Rgba,
         palette: ThemePalette,
-        active: bool,
+        active_t: f32,
     ) -> Result<(), String> {
         let ratio = ratio.clamp(0.0, 1.0);
+        let active_t = active_t.clamp(0.0, 1.0);
         let r = track.height() * 0.5;
         let track_rr = D2D1_ROUNDED_RECT {
             rect: track.to_d2d(),
@@ -3343,13 +3968,13 @@ impl Renderer {
         };
 
         let track_b = self.brush(palette.surface_2)?;
-        let border_b = self.brush(palette.border)?;
+        let border_b = self.brush(lerp_rgba(palette.border, palette.gold, active_t * 0.6))?;
         let fill_b = self.brush(fill_color)?;
         let thumb_bg = self.brush(palette.surface)?;
-        let ring_b = self.brush(if active { palette.primary } else { palette.gold })?;
+        let ring_b = self.brush(lerp_rgba(palette.gold, palette.primary, active_t))?;
 
         let cy = (track.top + track.bottom) * 0.5;
-        let thumb_r = if active { 8.5 } else { 7.5 };
+        let thumb_r = lerp(7.5, 8.8, active_t);
         let thumb = D2D1_ELLIPSE {
             point: D2D_POINT_2F { x: fill_x, y: cy },
             radiusX: thumb_r,
@@ -3357,8 +3982,8 @@ impl Renderer {
         };
         let inner_dot = D2D1_ELLIPSE {
             point: D2D_POINT_2F { x: fill_x, y: cy },
-            radiusX: 2.5,
-            radiusY: 2.5,
+            radiusX: lerp(2.4, 3.0, active_t),
+            radiusY: lerp(2.4, 3.0, active_t),
         };
 
         unsafe {
@@ -3368,8 +3993,17 @@ impl Renderer {
             if ratio > 0.005 {
                 self.dc_target.FillRoundedRectangle(&fill_rr, &fill_b);
             }
+            if active_t > 0.02 {
+                let halo = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: fill_x, y: cy },
+                    radiusX: thumb_r + 3.0 * active_t,
+                    radiusY: thumb_r + 3.0 * active_t,
+                };
+                let halo_b = self.brush(fill_color.with_alpha(0.18 * active_t))?;
+                self.dc_target.FillEllipse(&halo, &halo_b);
+            }
             self.dc_target.FillEllipse(&thumb, &thumb_bg);
-            self.dc_target.DrawEllipse(&thumb, &ring_b, 1.7, None);
+            self.dc_target.DrawEllipse(&thumb, &ring_b, lerp(1.6, 2.0, active_t), None);
             self.dc_target.FillEllipse(&inner_dot, &fill_b);
         }
         Ok(())

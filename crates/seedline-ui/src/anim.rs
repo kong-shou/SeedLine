@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use crate::layout::PixelRect;
 use crate::theme::Rgba;
 
-// Timing constants strictly matching DESIGN.md section 4 (in seconds)
+// Timing constants calibrated from DESIGN.md section 4 & M10 specs (in seconds)
 pub const PILL_HOVER_SECS: f32 = 0.140;
 pub const PILL_SNAP_SECS: f32 = 0.180;
 pub const PILL_PULSE_CYCLES: u32 = 3;
@@ -15,9 +17,15 @@ pub const VINE_PARALLAX_OFFSET_DIPS: f32 = 6.0;
 pub const SIGIL_HOVER_SECS: f32 = 0.160;
 pub const SIGIL_REFRESH_SECS: f32 = 0.320;
 pub const SEGMENT_SLIDE_SECS: f32 = 0.180;
+pub const STATUS_SLIDE_SECS: f32 = 0.200;
+pub const TOGGLE_SWITCH_SECS: f32 = 0.200;
+pub const SLIDER_ACTIVE_SECS: f32 = 0.140;
+pub const SLIDER_FOLLOW_SPEED: f32 = 28.0;
+pub const SLIDER_FOLLOW_EPSILON: f32 = 0.0015;
 
 pub const CARD_HOVER_SECS: f32 = 0.140;
 pub const CARD_PRESS_SECS: f32 = 0.090;
+pub const CARD_EXPAND_SECS: f32 = 0.200;
 pub const VIEW_TRANSITION_SECS: f32 = 0.200;
 pub const TOAST_TOTAL_SECS: f32 = 1.500;
 pub const TOAST_IN_SECS: f32 = 0.180;
@@ -29,6 +37,8 @@ pub const DAG_NODE_POP_SECS: f32 = 0.110;
 
 pub const README_PREVIEW_IN_SECS: f32 = 0.160;
 pub const README_PREVIEW_OUT_SECS: f32 = 0.120;
+pub const README_FOLLOW_SPEED: f32 = 16.0;
+pub const README_FOLLOW_EPSILON_PX: f32 = 0.35;
 
 pub const FRAME_INTERVAL_MS: u32 = 16; // ~60fps on-demand timer
 
@@ -149,6 +159,71 @@ impl ScalarTween {
         self.value = lerp(self.start_val, self.target_val, eased);
         if raw >= 1.0 {
             self.value = self.target_val;
+            self.active = false;
+        }
+        true
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub const fn target_value(&self) -> f32 {
+        self.target_val
+    }
+}
+
+/// Exponentially damped smooth follower for continuous pointer-linked positioning.
+/// Strictly snaps to `target` within `epsilon` so the on-demand timer stops at rest (0% idle CPU).
+#[derive(Debug, Clone, Copy)]
+pub struct SmoothFollow {
+    pub value: f32,
+    pub target: f32,
+    speed: f32,
+    epsilon: f32,
+    active: bool,
+}
+
+impl SmoothFollow {
+    pub const fn new(initial: f32, speed: f32, epsilon: f32) -> Self {
+        Self {
+            value: initial,
+            target: initial,
+            speed,
+            epsilon,
+            active: false,
+        }
+    }
+
+    pub fn snap_to(&mut self, value: f32) {
+        self.value = value;
+        self.target = value;
+        self.active = false;
+    }
+
+    pub fn freeze(&mut self) {
+        self.target = self.value;
+        self.active = false;
+    }
+
+    pub fn set_target(&mut self, target: f32, reduced_motion: bool) {
+        if reduced_motion || (self.value - target).abs() <= self.epsilon {
+            self.snap_to(target);
+            return;
+        }
+        self.target = target;
+        self.active = true;
+    }
+
+    pub fn tick(&mut self, dt: f32) -> bool {
+        if !self.active {
+            return false;
+        }
+        let dt = dt.max(0.0);
+        let factor = 1.0 - (-self.speed * dt).exp();
+        self.value += (self.target - self.value) * factor;
+        if (self.target - self.value).abs() <= self.epsilon {
+            self.value = self.target;
             self.active = false;
         }
         true
@@ -320,7 +395,9 @@ pub struct TickEvents {
     pub toast_expired: bool,
     pub snap_rect_updated: Option<PixelRect>,
     pub readme_needs_redraw: bool,
+    pub readme_position_updated: bool,
     pub readme_hide_finished: bool,
+    pub timeline_layout_updated: bool,
 }
 
 /// Centralized, on-demand 60fps motion controller implementing all DESIGN.md section 4 specs.
@@ -361,6 +438,18 @@ pub struct MotionEngine {
     pub readme_phase: ReadmePreviewAnimPhase,
     pub readme_elapsed: f32,
     pub readme_progress: f32,
+    pub readme_card_top: SmoothFollow,
+    pub readme_drawer_anchor_y: SmoothFollow,
+    // 7. Settings Controls (toggle switches & sliders) + Vertical Timeline Card Expand/Collapse
+    pub toggle_auto_collapse: ScalarTween,
+    pub toggle_autostart: ScalarTween,
+    pub toggle_reduced_motion: ScalarTween,
+    pub slider_opacity: SmoothFollow,
+    pub slider_blur: SmoothFollow,
+    pub slider_readme_delay: SmoothFollow,
+    pub slider_readme_lines: SmoothFollow,
+    pub slider_active_t: [ScalarTween; 4],
+    pub event_expand_tweens: HashMap<String, ScalarTween>,
 }
 
 impl MotionEngine {
@@ -398,6 +487,26 @@ impl MotionEngine {
             readme_phase: ReadmePreviewAnimPhase::Hidden,
             readme_elapsed: 0.0,
             readme_progress: 0.0,
+            readme_card_top: SmoothFollow::new(0.0, README_FOLLOW_SPEED, README_FOLLOW_EPSILON_PX),
+            readme_drawer_anchor_y: SmoothFollow::new(
+                0.0,
+                README_FOLLOW_SPEED,
+                README_FOLLOW_EPSILON_PX,
+            ),
+            toggle_auto_collapse: ScalarTween::new(1.0),
+            toggle_autostart: ScalarTween::new(0.0),
+            toggle_reduced_motion: ScalarTween::new(if reduced_motion { 1.0 } else { 0.0 }),
+            slider_opacity: SmoothFollow::new(0.9, SLIDER_FOLLOW_SPEED, SLIDER_FOLLOW_EPSILON),
+            slider_blur: SmoothFollow::new(0.0, SLIDER_FOLLOW_SPEED, SLIDER_FOLLOW_EPSILON),
+            slider_readme_delay: SmoothFollow::new(0.375, SLIDER_FOLLOW_SPEED, SLIDER_FOLLOW_EPSILON),
+            slider_readme_lines: SmoothFollow::new(0.21, SLIDER_FOLLOW_SPEED, SLIDER_FOLLOW_EPSILON),
+            slider_active_t: [
+                ScalarTween::new(0.0),
+                ScalarTween::new(0.0),
+                ScalarTween::new(0.0),
+                ScalarTween::new(0.0),
+            ],
+            event_expand_tweens: HashMap::new(),
         }
     }
 
@@ -446,6 +555,28 @@ impl MotionEngine {
             }
             _ => {}
         }
+        self.readme_card_top.snap_to(self.readme_card_top.target);
+        self.readme_drawer_anchor_y
+            .snap_to(self.readme_drawer_anchor_y.target);
+        self.toggle_auto_collapse
+            .set_immediate(self.toggle_auto_collapse.target_val);
+        self.toggle_autostart
+            .set_immediate(self.toggle_autostart.target_val);
+        self.toggle_reduced_motion
+            .set_immediate(self.toggle_reduced_motion.target_val);
+        self.slider_opacity.snap_to(self.slider_opacity.target);
+        self.slider_blur.snap_to(self.slider_blur.target);
+        self.slider_readme_delay
+            .snap_to(self.slider_readme_delay.target);
+        self.slider_readme_lines
+            .snap_to(self.slider_readme_lines.target);
+        for s in &mut self.slider_active_t {
+            s.set_immediate(s.target_val);
+        }
+        self.event_expand_tweens.retain(|_, tween| {
+            tween.set_immediate(tween.target_val);
+            tween.value > 1e-4
+        });
     }
 
     pub fn has_active(&self) -> bool {
@@ -460,6 +591,17 @@ impl MotionEngine {
                 self.readme_phase,
                 ReadmePreviewAnimPhase::Showing | ReadmePreviewAnimPhase::Hiding
             )
+            || self.readme_card_top.is_active()
+            || self.readme_drawer_anchor_y.is_active()
+            || self.toggle_auto_collapse.is_active()
+            || self.toggle_autostart.is_active()
+            || self.toggle_reduced_motion.is_active()
+            || self.slider_opacity.is_active()
+            || self.slider_blur.is_active()
+            || self.slider_readme_delay.is_active()
+            || self.slider_readme_lines.is_active()
+            || self.slider_active_t.iter().any(|s| s.is_active())
+            || self.event_expand_tweens.values().any(|t| t.is_active())
             || self.sigil_hover_deg.is_active()
             || self.sigil_spin_active
             || self.filter_pos.is_active()
@@ -505,6 +647,25 @@ impl MotionEngine {
         self.readme_phase = ReadmePreviewAnimPhase::Hidden;
         self.readme_elapsed = 0.0;
         self.readme_progress = 0.0;
+        self.readme_card_top.freeze();
+        self.readme_drawer_anchor_y.freeze();
+    }
+
+    pub fn snap_readme_position(&mut self, card_top_px: f32, drawer_anchor_y_px: f32) {
+        self.readme_card_top.snap_to(card_top_px);
+        self.readme_drawer_anchor_y.snap_to(drawer_anchor_y_px);
+    }
+
+    pub fn set_readme_position_target(&mut self, card_top_px: f32, drawer_anchor_y_px: f32) {
+        self.readme_card_top
+            .set_target(card_top_px, self.reduced_motion);
+        self.readme_drawer_anchor_y
+            .set_target(drawer_anchor_y_px, self.reduced_motion);
+    }
+
+    pub fn freeze_readme_position(&mut self) {
+        self.readme_card_top.freeze();
+        self.readme_drawer_anchor_y.freeze();
     }
 
     pub fn readme_alpha(&self) -> f32 {
@@ -605,7 +766,7 @@ impl MotionEngine {
     pub fn set_status_index(&mut self, index: usize) {
         self.status_pos.animate_to(
             index as f32,
-            SEGMENT_SLIDE_SECS,
+            STATUS_SLIDE_SECS,
             Easing::EaseOut,
             self.reduced_motion,
         );
@@ -613,6 +774,109 @@ impl MotionEngine {
 
     pub fn set_status_index_immediate(&mut self, index: usize) {
         self.status_pos.set_immediate(index as f32);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_settings_immediate(
+        &mut self,
+        opacity_ratio: f32,
+        blur_ratio: f32,
+        delay_ratio: f32,
+        lines_ratio: f32,
+        auto_collapse: bool,
+        autostart: bool,
+        reduced_motion_pref: bool,
+    ) {
+        self.slider_opacity.snap_to(opacity_ratio.clamp(0.0, 1.0));
+        self.slider_blur.snap_to(blur_ratio.clamp(0.0, 1.0));
+        self.slider_readme_delay.snap_to(delay_ratio.clamp(0.0, 1.0));
+        self.slider_readme_lines.snap_to(lines_ratio.clamp(0.0, 1.0));
+        self.toggle_auto_collapse
+            .set_immediate(if auto_collapse { 1.0 } else { 0.0 });
+        self.toggle_autostart
+            .set_immediate(if autostart { 1.0 } else { 0.0 });
+        self.toggle_reduced_motion
+            .set_immediate(if reduced_motion_pref { 1.0 } else { 0.0 });
+    }
+
+    pub fn set_toggle_auto_collapse(&mut self, enabled: bool) {
+        self.toggle_auto_collapse.animate_to(
+            if enabled { 1.0 } else { 0.0 },
+            TOGGLE_SWITCH_SECS,
+            Easing::EaseOut,
+            self.reduced_motion,
+        );
+    }
+
+    pub fn set_toggle_autostart(&mut self, enabled: bool) {
+        self.toggle_autostart.animate_to(
+            if enabled { 1.0 } else { 0.0 },
+            TOGGLE_SWITCH_SECS,
+            Easing::EaseOut,
+            self.reduced_motion,
+        );
+    }
+
+    pub fn set_toggle_reduced_motion(&mut self, enabled: bool) {
+        self.toggle_reduced_motion.animate_to(
+            if enabled { 1.0 } else { 0.0 },
+            TOGGLE_SWITCH_SECS,
+            Easing::EaseOut,
+            self.reduced_motion,
+        );
+    }
+
+    pub fn set_slider_targets(
+        &mut self,
+        opacity_ratio: f32,
+        blur_ratio: f32,
+        delay_ratio: f32,
+        lines_ratio: f32,
+    ) {
+        self.slider_opacity
+            .set_target(opacity_ratio.clamp(0.0, 1.0), self.reduced_motion);
+        self.slider_blur
+            .set_target(blur_ratio.clamp(0.0, 1.0), self.reduced_motion);
+        self.slider_readme_delay
+            .set_target(delay_ratio.clamp(0.0, 1.0), self.reduced_motion);
+        self.slider_readme_lines
+            .set_target(lines_ratio.clamp(0.0, 1.0), self.reduced_motion);
+    }
+
+    pub fn set_slider_active_states(&mut self, active: [bool; 4]) {
+        for (slot, is_active) in self.slider_active_t.iter_mut().zip(active) {
+            let target = if is_active { 1.0 } else { 0.0 };
+            if (slot.target_val - target).abs() > 1e-4 {
+                slot.animate_to(target, SLIDER_ACTIVE_SECS, Easing::EaseOut, self.reduced_motion);
+            }
+        }
+    }
+
+    pub fn set_event_expanded(&mut self, event_id: &str, expanded: bool) {
+        let target = if expanded { 1.0 } else { 0.0 };
+        let initial = if expanded { 0.0 } else { 1.0 };
+        let tween = self
+            .event_expand_tweens
+            .entry(event_id.to_string())
+            .or_insert_with(|| ScalarTween::new(initial));
+        tween.animate_to(target, CARD_EXPAND_SECS, Easing::EaseOut, self.reduced_motion);
+        if !tween.is_active() && tween.value <= 1e-4 {
+            self.event_expand_tweens.remove(event_id);
+        }
+    }
+
+    pub fn event_expand_progress(&self, event_id: &str, is_expanded: bool) -> f32 {
+        if let Some(tween) = self.event_expand_tweens.get(event_id) {
+            tween.value.clamp(0.0, 1.0)
+        } else if is_expanded {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    pub fn clear_event_expand_tweens(&mut self) {
+        self.event_expand_tweens.clear();
     }
 
     pub fn set_view_index(&mut self, index: usize) {
@@ -917,6 +1181,51 @@ impl MotionEngine {
             _ => {}
         }
 
+        let mut readme_pos_moved = false;
+        if self.readme_card_top.tick(dt) {
+            readme_pos_moved = true;
+        }
+        if self.readme_drawer_anchor_y.tick(dt) {
+            readme_pos_moved = true;
+        }
+        if readme_pos_moved {
+            events.readme_position_updated = true;
+            events.readme_needs_redraw = true;
+        }
+
+        if self.toggle_auto_collapse.tick(dt) {
+            events.needs_redraw = true;
+        }
+        if self.toggle_autostart.tick(dt) {
+            events.needs_redraw = true;
+        }
+        if self.toggle_reduced_motion.tick(dt) {
+            events.needs_redraw = true;
+        }
+        if self.slider_opacity.tick(dt)
+            | self.slider_blur.tick(dt)
+            | self.slider_readme_delay.tick(dt)
+            | self.slider_readme_lines.tick(dt)
+        {
+            events.needs_redraw = true;
+        }
+        for s in &mut self.slider_active_t {
+            if s.tick(dt) {
+                events.needs_redraw = true;
+            }
+        }
+        let mut any_card_moved = false;
+        self.event_expand_tweens.retain(|_, tween| {
+            if tween.tick(dt) {
+                any_card_moved = true;
+            }
+            tween.is_active() || tween.value > 1e-4
+        });
+        if any_card_moved {
+            events.timeline_layout_updated = true;
+            events.needs_redraw = true;
+        }
+
         events
     }
 }
@@ -1058,5 +1367,135 @@ mod tests {
         let end = engine.tick(0.10).snap_rect_updated.unwrap();
         assert_eq!(end, to);
         assert!(engine.snap_anim.is_none());
+    }
+
+    #[test]
+    fn readme_smooth_follow_settles_to_idle_and_respects_reduced_motion_and_freeze() {
+        let mut engine = MotionEngine::new(false, true);
+        engine.snap_readme_position(200.0, 360.0);
+        assert!(!engine.has_active());
+
+        engine.set_readme_position_target(320.0, 520.0);
+        assert!(engine.has_active());
+
+        let first = engine.tick(0.016);
+        assert!(first.readme_position_updated);
+        assert!(first.readme_needs_redraw);
+        assert!(engine.readme_card_top.value > 200.0 && engine.readme_card_top.value < 320.0);
+
+        // Freezing locks current position & drawer anchor immediately (anti-chase guard)
+        let locked_top = engine.readme_card_top.value;
+        let locked_anchor = engine.readme_drawer_anchor_y.value;
+        engine.freeze_readme_position();
+        assert!(!engine.has_active());
+        assert_eq!(engine.readme_card_top.value, locked_top);
+        assert_eq!(engine.readme_drawer_anchor_y.value, locked_anchor);
+
+        // Resuming settles smoothly to target and returns to 0% idle CPU
+        engine.set_readme_position_target(320.0, 520.0);
+        for _ in 0..40 {
+            engine.tick(0.016);
+        }
+        assert!(!engine.has_active());
+        assert_eq!(engine.readme_card_top.value, 320.0);
+        assert_eq!(engine.readme_drawer_anchor_y.value, 520.0);
+
+        // Reduced motion snaps immediately with zero active timers
+        let mut reduced = MotionEngine::new(true, true);
+        reduced.snap_readme_position(100.0, 200.0);
+        reduced.set_readme_position_target(280.0, 460.0);
+        assert!(!reduced.has_active());
+        assert_eq!(reduced.readme_card_top.value, 280.0);
+        assert_eq!(reduced.readme_drawer_anchor_y.value, 460.0);
+    }
+
+    #[test]
+    fn status_toggle_and_slider_animations_converge_and_respect_reduced_motion() {
+        let mut engine = MotionEngine::new(false, true);
+        engine.sync_settings_immediate(0.9, 0.0, 0.375, 0.21, true, false, false);
+        assert!(!engine.has_active());
+
+        // 3-option status segmented control animates smoothly across 0 -> 2
+        engine.set_status_index(2);
+        assert!(engine.has_active());
+        assert_eq!(engine.status_pos.target_value(), 2.0);
+        engine.tick(0.05);
+        assert!(engine.status_pos.value > 0.0 && engine.status_pos.value < 2.0);
+
+        // Settings toggles & sliders animate smoothly
+        engine.set_toggle_auto_collapse(false);
+        engine.set_toggle_autostart(true);
+        engine.set_slider_targets(0.5, 0.8, 0.0, 1.0);
+        engine.set_slider_active_states([true, false, false, false]);
+        assert!(engine.has_active());
+
+        // Tick at 144Hz (6.944ms steps) for ~350ms -> everything settles cleanly to rest (0% idle CPU)
+        for _ in 0..55 {
+            engine.tick(1.0 / 144.0);
+        }
+        assert!(!engine.has_active());
+        assert_eq!(engine.status_pos.value, 2.0);
+        assert_eq!(engine.toggle_auto_collapse.value, 0.0);
+        assert_eq!(engine.toggle_autostart.value, 1.0);
+        assert_eq!(engine.slider_opacity.value, 0.5);
+        assert_eq!(engine.slider_blur.value, 0.8);
+        assert_eq!(engine.slider_readme_delay.value, 0.0);
+        assert_eq!(engine.slider_readme_lines.value, 1.0);
+        assert_eq!(engine.slider_active_t[0].value, 1.0);
+
+        // Reduced motion snaps everything immediately with zero active timers
+        let mut reduced = MotionEngine::new(true, true);
+        reduced.set_status_index(1);
+        reduced.set_toggle_autostart(true);
+        reduced.set_slider_targets(0.25, 0.75, 0.5, 0.5);
+        assert!(!reduced.has_active());
+        assert_eq!(reduced.status_pos.value, 1.0);
+        assert_eq!(reduced.toggle_autostart.value, 1.0);
+        assert_eq!(reduced.slider_opacity.value, 0.25);
+    }
+
+    #[test]
+    fn timeline_card_expand_and_collapse_animation_interpolates_and_settles_to_idle() {
+        let mut engine = MotionEngine::new(false, true);
+        assert_eq!(engine.event_expand_progress("ev_0001", false), 0.0);
+
+        // Expand ev_0001
+        engine.set_event_expanded("ev_0001", true);
+        assert!(engine.has_active());
+        let ev1 = engine.tick(0.08);
+        assert!(ev1.timeline_layout_updated);
+        assert!(ev1.needs_redraw);
+        let mid_expand = engine.event_expand_progress("ev_0001", true);
+        assert!(mid_expand > 0.1 && mid_expand < 0.99);
+
+        // Finish expanding (200ms total) -> settles cleanly to 1.0 and 0% idle CPU
+        for _ in 0..25 {
+            engine.tick(1.0 / 120.0);
+        }
+        assert!(!engine.has_active());
+        assert_eq!(engine.event_expand_progress("ev_0001", true), 1.0);
+
+        // Collapse ev_0001 -> smoothly interpolates back to 0.0 and prunes entry
+        engine.set_event_expanded("ev_0001", false);
+        assert!(engine.has_active());
+        engine.tick(0.08);
+        let mid_collapse = engine.event_expand_progress("ev_0001", false);
+        assert!(mid_collapse > 0.01 && mid_collapse < 0.9);
+
+        for _ in 0..25 {
+            engine.tick(1.0 / 120.0);
+        }
+        assert!(!engine.has_active());
+        assert_eq!(engine.event_expand_progress("ev_0001", false), 0.0);
+        assert!(!engine.event_expand_tweens.contains_key("ev_0001"));
+
+        // Reduced motion toggles instantaneously without starting timers
+        let mut reduced = MotionEngine::new(true, true);
+        reduced.set_event_expanded("ev_0002", true);
+        assert!(!reduced.has_active());
+        assert_eq!(reduced.event_expand_progress("ev_0002", true), 1.0);
+        reduced.set_event_expanded("ev_0002", false);
+        assert!(!reduced.has_active());
+        assert_eq!(reduced.event_expand_progress("ev_0002", false), 0.0);
     }
 }
