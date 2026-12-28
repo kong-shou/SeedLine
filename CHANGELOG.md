@@ -2,6 +2,16 @@
 
 All notable changes to **SeedLine** are documented in this file.
 
+## [1.1.1] - 2026-12-28
+
+Patch release fixing the collapsed edge pill visual artifact and adding a ready-to-run Windows Inno Setup installer to the release artifacts.
+
+### UI Fix
+- **Edge Pill Top Gap Fix**: Removed the solid `10px` gold `tip_cap` overlay inside `Renderer::render_pill` (and unused `PILL_TIP_CAP_LENGTH` / `compute_pill_tip_cap_rect` helpers) so the collapsed edge pill bar renders with clean, continuous green fill and crisp `1px` antique-gold rim while preserving the unread-node gold pulse indicator dot.
+
+### Packaging & Distribution
+- Published release artifacts: Windows wizard installer (`SeedLine-v1.1.1-windows-x64-setup.exe`), portable single binary (`SeedLine-v1.1.1-windows-x64.exe`), script bundle (`SeedLine-v1.1.1-windows-x64.zip`), and `SHA256SUMS.txt`.
+
 ## [1.1.0] - 2026-12-23
 
 Feature and polish release covering milestones **M7–M10**: project sorting & drag reordering, long-text timeline ergonomics, mouse-parallax README hover previews, smooth control/card animations, and native 60–240Hz high-refresh frame pacing (0% idle CPU).

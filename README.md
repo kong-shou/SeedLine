@@ -4,7 +4,7 @@
 
 ---
 
-## 核心亮点 (`v1.1.0`)
+## 核心亮点 (`v1.1.1`)
 
 - **单文件极简原生架构**：一个 `seedline.exe` 同时内置 **桌面 UI**、**CLI** 与 **JSON-RPC 2.0 MCP Server**，零 Electron / WebView2、零外部运行时依赖。
 - **纳西妲扁平双主题与 60–240Hz 原生高刷动效**：内置 **白草净善**（浅色）与 **幽林夜梦**（深色）双主题、四叶印与须弥藤蔓视差层；高精度 `FramePacer` + `QpcClock` 自动适配当前显示器刷新率（60–240Hz），所有切换开关、状态分段与时间线卡片均带丝滑过渡，静止时完全停表（0% CPU），并自动尊重 Windows 减弱动画设置。
@@ -19,14 +19,19 @@
 
 ## 快速安装与使用
 
-### 方式一：便携版（双击即用）
+### 方式一：向导安装包（推荐）
 
-1. 从 Release 下载 `SeedLine-v1.1.0-windows-x64.exe`（可重命名为 `seedline.exe`）。
+1. 从 Release 下载 `SeedLine-v1.1.1-windows-x64-setup.exe` 并双击运行（默认用户级安装，无需管理员权限）。
+2. 向导支持自定义安装目录、桌面快捷方式、加入用户 `PATH`、开机自启以及安装通用 Agent Skill。
+
+### 方式二：便携版（双击即用）
+
+1. 从 Release 下载 `SeedLine-v1.1.1-windows-x64.exe`（可重命名为 `seedline.exe`）。
 2. **直接双击运行**：自动隐藏黑框控制台，常驻屏幕右侧边缘细条与系统托盘；点击细条展开抽屉，右键细条或托盘打开快捷菜单。
 
-### 方式二：安装版（PowerShell 安装脚本，推荐）
+### 方式三：安装版（PowerShell 安装脚本）
 
-下载并解压 `SeedLine-v1.1.0-windows-x64.zip`，在解压目录打开 PowerShell 执行：
+下载并解压 `SeedLine-v1.1.1-windows-x64.zip`，在解压目录打开 PowerShell 执行：
 
 ```powershell
 # 标准安装（安装到 %LOCALAPPDATA%\Programs\SeedLine\ 并创建开始菜单快捷方式）

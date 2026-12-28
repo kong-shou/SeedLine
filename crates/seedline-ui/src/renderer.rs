@@ -44,7 +44,7 @@ use crate::anim::{lerp, lerp_rgba, subdivide_cubic_bezier, MotionEngine};
 use crate::layout::{
     compute_dag_inspector_summary_rect, compute_detail_view_layout, compute_drag_insert_y,
     compute_drawer_regions, compute_event_card_height_animated, compute_list_view_layout,
-    compute_pill_tip_cap_rect, compute_pill_visual_rect_animated, compute_project_card_rect,
+    compute_pill_visual_rect_animated, compute_project_card_rect,
     compute_settings_view_layout, compute_text_link_rects, compute_variable_event_card_rects,
     is_event_summary_truncated, PixelRect, PointF, ReadmePreviewSide, RectF, DRAWER_BORDER_WIDTH,
     DRAWER_RADIUS, EVENT_CARD_GAP, EVENT_CARD_SUMMARY_COLLAPSED_HEIGHT, PROJECT_CARD_HEIGHT,
@@ -413,16 +413,6 @@ impl Renderer {
 
             unsafe {
                 self.dc_target.FillRoundedRectangle(&pill_rr, &fill_brush);
-
-                // Tiny antique gold tip cap at the top / leading end of the pill bar
-                let tip_rect = compute_pill_tip_cap_rect(pill, edge);
-                let tip_r = tip_rect.width().min(tip_rect.height()) * 0.5;
-                let tip_rr = D2D1_ROUNDED_RECT {
-                    rect: tip_rect.to_d2d(),
-                    radiusX: tip_r,
-                    radiusY: tip_r,
-                };
-                self.dc_target.FillRoundedRectangle(&tip_rr, &gold_brush);
 
                 // Crisp 1px antique gold rim
                 self.dc_target

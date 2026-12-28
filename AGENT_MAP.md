@@ -23,7 +23,7 @@
 | OS Integration | `crates/seedline-ui/src/{system.rs,watcher.rs}` | `FramePacer`, `QpcClock`, `OutsideClickHook`, `apply_window_backdrop_blur`, `TrayIcon`, `FileWatcher` | Adaptive 60–240Hz waitable-timer pacer (0% idle), `WH_MOUSE_LL` outside-click hook, DWM blur, tray, fullscreen hide & FS watcher |
 | Nahida Dual Theme | `crates/seedline-ui/src/theme.rs` | `ThemePalette::for_mode` | Light (`白草净善`) and Dark (`幽林夜梦`) flat token palettes |
 | Installer & Packaging | `installer/{install.ps1,uninstall.ps1,SeedLine.iss}` | PS 5.1 & Inno Setup 6 | Per-user installation, Start Menu/Desktop/PATH/Autostart/Skill setup & safe uninstall |
-| Release Notes | `CHANGELOG.md` | — | Version history and release highlights (`v1.1.0`) |
+| Release Notes | `CHANGELOG.md` | — | Version history and release highlights (`v1.1.1`) |
 
 ## Module Dependencies
 

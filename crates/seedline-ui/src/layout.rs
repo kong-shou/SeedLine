@@ -6,7 +6,6 @@ pub const PILL_THICKNESS_HOVER: f32 = 8.0;
 pub const PILL_LENGTH: f32 = 108.0;
 pub const PILL_WINDOW_THICKNESS: f32 = 14.0;
 pub const PILL_WINDOW_PADDING_ENDS: f32 = 6.0;
-pub const PILL_TIP_CAP_LENGTH: f32 = 10.0;
 
 pub const DRAWER_WIDTH: f32 = 424.0;
 pub const DRAWER_HEIGHT: f32 = 668.0;
@@ -229,24 +228,6 @@ pub fn compute_pill_visual_rect_animated(
             (window_height_dips - thick - inset).max(0.0),
             PILL_LENGTH.min(window_width_dips),
             thick,
-        ),
-    }
-}
-
-/// Computes the tiny antique gold tip cap rect on the pill bar (top tip for Left/Right, leading tip for Top/Bottom).
-pub fn compute_pill_tip_cap_rect(pill: RectF, edge: DockEdge) -> RectF {
-    match edge {
-        DockEdge::Left | DockEdge::Right => RectF::new(
-            pill.left,
-            pill.top,
-            pill.right,
-            (pill.top + PILL_TIP_CAP_LENGTH).min(pill.bottom),
-        ),
-        DockEdge::Top | DockEdge::Bottom => RectF::new(
-            pill.left,
-            pill.top,
-            (pill.left + PILL_TIP_CAP_LENGTH).min(pill.right),
-            pill.bottom,
         ),
     }
 }
@@ -1192,10 +1173,6 @@ mod tests {
             true,
         );
         assert!((hovered.width() - PILL_THICKNESS_HOVER).abs() < 1e-4);
-
-        let tip = compute_pill_tip_cap_rect(idle, DockEdge::Right);
-        assert_eq!(tip.top, idle.top);
-        assert!((tip.height() - PILL_TIP_CAP_LENGTH).abs() < 1e-4);
     }
 
     #[test]
