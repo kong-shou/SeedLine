@@ -53,7 +53,7 @@ powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\SeedLine\un
 
 > 也可以在 Windows「已安装的应用」中直接卸载 SeedLine。若希望打包向导式 `.exe` 安装器，可使用仓库内自带的 `installer/SeedLine.iss`（Inno Setup 6）。
 
-### 方式三：从源码构建
+### 方式四：从源码构建
 
 需要 Rust 工具链（`cargo` / `rustc`，Windows x64）：
 
